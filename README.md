@@ -15,29 +15,99 @@ Aplikasi lokal untuk memilih dari enam feed CCTV jalur masuk Kota Yogyakarta ber
 
 Label arah menyatakan koridor kendaraan menuju pusat kota, bukan jaminan lajur yang terlihat pada gambar. Katalog sumber tetap berisi sekitar 600 kamera; API aplikasi hanya menampilkan enam pilihan di atas.
 
-## Analisis HAR
+## Instalasi
 
-`cctv.jogjaprov.go.id.har` berisi 51 request. Katalog `GET /api/v1/location-pins` mengembalikan 601 kamera CCTV dari delapan kelompok pengelola. Detail kamera menyediakan `stream_url`, yang pada kamera sampel adalah:
+### 1. Siapkan kebutuhan
 
-```text
-https://cctv.jogjaprov.go.id/cctv-proxy/atcs-kota/streams/SimpangGondomananSelatan.stream.m3u8
+- Git untuk mengunduh project.
+- Python 3.9+ beserta modul `venv` dan `pip`.
+- Node.js 22 LTS atau versi LTS lebih baru, beserta npm.
+- Koneksi internet untuk memasang dependensi dan mengakses CCTV.
+
+### 2. Unduh project
+
+```bash
+git clone https://github.com/faeznz/smart-jogja-traffic-tracker.git
+cd smart-jogja-traffic-tracker
 ```
 
-Playlist berisi segmen MPEG-TS `.ts` berdurasi sekitar dua detik. Rata-rata ukuran 16 segmen yang terekam sekitar 686 KB, setara perkiraan bitrate 2,74 Mbps. HAR hanya merekam playback Simpang Gondomanan view Selatan; kamera lain tercatat pada katalog, tetapi belum terverifikasi stream-nya. Beberapa request Pusher gagal DNS, namun bukan bagian dari jalur video HLS. Endpoint katalog/detail/playlist yang diperiksa tidak memakai cookie maupun Authorization.
+### 3. Buat dan aktifkan virtual environment
 
-## Menjalankan dari root
-
-Python 3.9+ dan Node.js/npm diperlukan. Dari root project:
+Linux/macOS:
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -r backend/requirements.txt
-npm --prefix frontend install
+```
+
+Windows (Command Prompt):
+
+```bat
+python -m venv .venv
+.venv\Scripts\activate.bat
+```
+
+### 4. Pasang dependensi
+
+Jalankan dari root project setelah virtual environment aktif:
+
+```bash
+python -m pip install -r backend/requirements.txt
+npm --prefix frontend ci
+```
+
+### 5. Jalankan aplikasi
+
+```bash
 python run.py
 ```
 
 Buka `http://localhost:8000`. Frontend dan API berjalan pada origin/port yang sama; endpoint API diawali `/api` dan Swagger tersedia di `http://localhost:8000/api/docs`. `python run.py` membangun frontend terlebih dahulu, lalu menjalankan server.
+
+Untuk menjalankan ulang, aktifkan virtual environment dan jalankan `python run.py` dari root project. Hentikan server dengan `Ctrl+C`.
+
+## Cara pengambilan stream CCTV
+
+Stream kamera tersedia melalui situs [CCTV Jogja Istimewa](https://cctv.jogjaprov.go.id). URL stream dapat diambil langsung melalui browser atau melalui API katalog kamera.
+
+### Melalui browser
+
+1. Buka `https://cctv.jogjaprov.go.id` di Chrome atau Firefox.
+2. Tekan `F12` atau `Ctrl+Shift+I` untuk membuka Developer Tools, lalu pilih tab **Network** sebelum memilih kamera. Jika daftar request kosong, muat ulang halaman.
+3. Cari dan buka kamera yang ingin dilihat pada situs.
+4. Ketik `m3u8` pada filter Network saat video diputar.
+5. Pilih request playlist, lalu salin **Request URL** pada bagian **Headers**. URL tersebut adalah alamat stream CCTV yang dipilih.
+
+URL `.m3u8` merupakan playlist HLS yang merujuk ke segmen video, bukan halaman web atau file video tunggal. Jika kamera tidak memuat video, coba kamera lain yang sedang online.
+
+### Melalui API sumber
+
+Contoh berikut dijalankan di terminal Linux/macOS atau Git Bash. Ambil katalog untuk mengetahui nama dan `slug` kamera:
+
+```bash
+curl --get 'https://cctv.jogjaprov.go.id/api/v1/location-pins' \
+  --data-urlencode 'filter[has_slug]=true' \
+  --data-urlencode 'filter[disabled]=false' \
+  --data-urlencode 'fields[location-pins]=name,alias_name,slug,connected'
+```
+
+Gunakan `slug` dari katalog untuk meminta URL stream. Contoh untuk Simpang Monjali view Selatan:
+
+```bash
+curl --get 'https://cctv.jogjaprov.go.id/api/v1/location-pins' \
+  --data-urlencode 'filter[slug]=simpang-monjali-view-selatan' \
+  --data-urlencode 'fields[location-pins]=name,alias_name,stream_url,connected'
+```
+
+Ambil nilai `data[0].attributes.stream_url` dari respons JSON. URL dan ketersediaan kamera dapat berubah, jadi ambil dari API saat dibutuhkan.
+
+### Alur di project ini
+
+- `GET /api/cameras` mengambil katalog sumber dan menyaring kamera berdasarkan `CAMERA_ROUTES` di `backend/main.py`.
+- `GET /api/cameras/{slug}` mengambil detail kamera, termasuk `stream_url`.
+- Frontend memutar `GET /api/streams/{slug}/index.m3u8`. Backend meneruskan playlist dan segmen video dari sumber agar pemutaran melalui origin aplikasi yang sama.
+
+Untuk mengganti pilihan kamera, gunakan `slug` dari katalog pada `CAMERA_ROUTES`, lalu sesuaikan label arah asal dan arah menuju kota.
 
 ## Jalur YOLO berikutnya
 
@@ -45,4 +115,4 @@ Saat inferensi dibutuhkan, tambahkan decoder frame Python yang membaca sumber HL
 
 ## Batasan
 
-Relay hanya menerima stream HTTPS dari host dan direktori CCTV Jogja yang ditemukan di HAR. Server CCTV atau jaringan sumber yang berubah dapat menyebabkan stream gagal. Stream publik ini direlay ke klien aplikasi; pastikan penggunaan dan distribusi ulang sesuai ketentuan pemilik feed.
+Relay hanya menerima stream HTTPS dari host `cctv.jogjaprov.go.id` dengan path berawalan `/cctv-proxy/`. Server CCTV atau jaringan sumber yang berubah dapat menyebabkan stream gagal. Stream publik ini direlay ke klien aplikasi; pastikan penggunaan dan distribusi ulang sesuai ketentuan pemilik feed.
