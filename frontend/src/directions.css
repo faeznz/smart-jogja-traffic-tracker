@@ -1,7 +1,0 @@
-.direction-group + .direction-group { border-top: 1px solid #344139; }
-.direction-heading { display: flex; justify-content: space-between; align-items: center; padding: 10px 20px 8px; color: #b5ec68; background: #1b2720; font: 10px 'DM Mono', monospace; letter-spacing: .08em; }
-.direction-heading small { color: #839188; font-size: 7px; }
-.direction-group .camera-item { border-top: 1px solid #29352e; }
-.camera-list { max-height: 520px; }
-@media (max-width: 700px) { .camera-list { max-height: 560px; } }
-@media (max-width: 420px) { .direction-heading { padding-left: 13px; padding-right: 13px; } }
