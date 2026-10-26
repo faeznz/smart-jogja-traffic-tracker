@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type PointerEvent } from 'react'
-import { Activity, AlertCircle, ArrowUpRight, Camera, ChevronRight, LayoutGrid, MapPin, Play, RefreshCw, Search, Trash2, X } from 'lucide-react'
+import { Activity, AlertCircle, ArrowUpRight, Camera, ChevronRight, LayoutGrid, Play, RefreshCw, Search, Trash2, X } from 'lucide-react'
 
 type CameraInfo = { id: string; slug: string; name: string; group: string; connected: boolean; featured: boolean; lat: number | null; lng: number | null; categories: string[]; approach: string; entry_direction: string; source: 'jogjaprov' | 'jogjakota' }
 type Counts = Record<string, number>
@@ -13,7 +13,7 @@ type SessionHistoryItem = { batch_id: string; requested_at: string; started_at: 
 
 const API = ''
 const DIRECTIONS = ['Utara', 'Timur', 'Barat', 'Selatan', 'Barat daya', 'Tenggara']
-const VEHICLE_CLASSES = ['Bus', 'Mobil Penumpang', 'Sepeda Motor', 'Truck']
+const VEHICLE_CLASSES = ['Sepeda Motor', 'Mobil Penumpang', 'Bus', 'Truck']
 const DEFAULT_REGION: Region = { x: 0.25, y: 0.25, width: 0.5, height: 0.5 }
 const CCTV_SOURCES = {
   jogjaprov: { label: 'CCTV Pemprov DIY', host: 'cctv.jogjaprov.go.id' },
@@ -407,26 +407,20 @@ function App() {
   }, [selected])
 
   return <div className="app-shell">
-    <aside className="app-sidebar">
-      <a className="brand" href="#live" onClick={event => { event.preventDefault(); closeCamera(); setPage('live') }} aria-label="ARUS JOGJA beranda"><span className="brand-mark"><Activity size={20} /></span><span className="brand-name"><strong>ARUS <b>JOGJA</b></strong><small>TRAFFIC MONITORING</small></span></a>
-      <span className="sidebar-caption">MENU UTAMA</span>
-      <nav className="sidebar-nav" aria-label="Navigasi utama">
-        <button className={page === 'live' ? 'sidebar-active' : ''} onClick={() => { setPage('live'); closeCamera() }}><LayoutGrid size={17} /><span>Kamera</span><i /></button>
-        <button className={page === 'monitoring' ? 'sidebar-active' : ''} onClick={() => { closeCamera(); setPage('monitoring') }}><Activity size={17} /><span>Pemantauan</span>{monitoring.active && <b className="sidebar-live-dot" />}</button>
-      </nav>
-      <div className="sidebar-bottom"><span className={`sidebar-status ${monitoring.status === 'recording' ? 'is-recording' : ''}`}><i />{monitoring.status === 'recording' ? 'MENGHITUNG' : monitoring.status === 'preparing' ? 'MENUNGGU KAMERA' : monitoring.status === 'paused' ? 'SESI DIJEDA' : 'SISTEM SIAP'}</span><span className="sidebar-place"><MapPin size={13} />Yogyakarta, DIY</span></div>
-    </aside>
-
     <section className="app-main">
       <header className="topbar">
-        <div className="topbar-title">{page === 'live' ? 'Kamera' : 'Pemantauan'}</div>
-        {page === 'live' && <label className="top-search"><Search size={16} /><input value={search} onChange={event => setSearch(event.target.value)} placeholder="Cari kamera atau koridor..." aria-label="Cari kamera atau koridor" /><kbd>⌘ K</kbd></label>}
+        <a className="brand" href="#live" onClick={event => { event.preventDefault(); closeCamera(); setPage('live') }} aria-label="ARUS JOGJA beranda"><span className="brand-mark"><Activity size={20} /></span><span className="brand-name"><strong>ARUS <b>JOGJA</b></strong><small>TRAFFIC MONITORING</small></span></a>
+        <nav className="main-nav" aria-label="Navigasi utama">
+          <button className={page === 'live' ? 'nav-active' : ''} aria-current={page === 'live' ? 'page' : undefined} onClick={() => { setPage('live'); closeCamera() }}><LayoutGrid size={17} /><span>Kamera</span></button>
+          <button className={page === 'monitoring' ? 'nav-active' : ''} aria-current={page === 'monitoring' ? 'page' : undefined} onClick={() => { closeCamera(); setPage('monitoring') }}><Activity size={17} /><span>Pemantauan</span>{monitoring.active && <b className="nav-live-dot" />}</button>
+        </nav>
         <div className="header-location"><span className="location-pulse" />YOGYAKARTA · DIY</div>
       </header>
 
       <main className={`main-screen ${page === 'live' ? 'show-live' : 'show-monitoring'}`}>
       {page === 'live' && <section className="live-page">
         <div className="camera-library-heading"><div><span className="section-label">PUSAT KAMERA</span><h1>Live camera</h1><p>Pilih titik CCTV untuk membuka live view dengan deteksi YOLO.</p></div><div className="library-tools"><span className="camera-count"><i />{cameras.length} TITIK AKSES</span><button className="icon-button" title="Segarkan daftar kamera" onClick={loadCameras} disabled={loading}><RefreshCw size={15} className={loading ? 'spin' : ''} /></button></div></div>
+        <label className="top-search"><Search size={18} /><input value={search} onChange={event => setSearch(event.target.value)} placeholder="Cari kamera atau koridor..." aria-label="Cari kamera atau koridor" /></label>
         <div className="camera-filters"><button className={direction === 'Semua koridor' ? 'filter-active' : ''} onClick={() => setDirection('Semua koridor')}>Semua</button>{DIRECTIONS.map(name => <button key={name} className={direction === name ? 'filter-active' : ''} onClick={() => setDirection(name)}>{name}</button>)}</div>
         {loading ? <div className="grid-message">Memuat kamera…</div> : error ? <div className="grid-message error"><AlertCircle size={18} />{error}</div> : filtered.length ? <div className="camera-grid">{filtered.map(camera => <CameraTile key={camera.slug} camera={camera} active={!selected} onClick={() => { editingRegionRef.current = false; editingSourceRef.current = null; setSelected(camera); setRegion(DEFAULT_REGION); setDraftRegion(DEFAULT_REGION); setEditingRegion(false); setRecordError('') }} />)}</div> : <div className="grid-message">Tidak ada kamera pada koridor ini.</div>}
       </section>}
