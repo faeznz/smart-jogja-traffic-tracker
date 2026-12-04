@@ -34,14 +34,14 @@ Kamera mewakili simpang pada koridor; arah pandang kamera, terutama PTZ, bisa be
 Setelah workflow dan Dockerfile ada pada commit rilis, kirim tag untuk membangun dan menerbitkan image ke GitHub Container Registry. Push branch biasa tidak menjalankan workflow.
 
 ```bash
-git tag v1.0.0
-git push origin v1.0.0
+git tag v1.0.1
+git push origin v1.0.1
 ```
 
-Setelah job **Publish Arus Jogja image** berhasil, jalankan image dengan tag yang sama. Volume `/data` menyimpan riwayat dan area hitung saat container diganti.
+Setelah job **Publish Arus Jogja image** berhasil, satu tag di GHCR memuat varian `linux/amd64` dan `linux/arm64`. Docker memilih arsitektur saat image ditarik. Gunakan Docker Engine di Linux atau Docker Desktop di macOS (Intel/Apple Silicon) dan Windows (mode Linux containers, misalnya dengan WSL 2). Volume `/data` menyimpan riwayat dan area hitung saat container diganti.
 
 ```bash
-docker run -d --name arus-jogja -p 8000:8000 -v arus-data:/data ghcr.io/faeznz/smart-jogja-traffic-tracker:v1.0.0
+docker run -d --name arus-jogja -p 8000:8000 -v arus-data:/data ghcr.io/faeznz/smart-jogja-traffic-tracker:v1.0.1
 ```
 
 ### 1. Siapkan kebutuhan
