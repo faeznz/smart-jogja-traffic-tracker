@@ -1,9 +1,12 @@
 import { useEffect, useMemo, useRef, useState, type PointerEvent } from 'react'
-import { Activity, AlertCircle, ArrowUpRight, Camera, ChevronRight, LayoutGrid, Play, RefreshCw, Search, Trash2, X } from 'lucide-react'
+import { Activity, AlertCircle, ArrowUpRight, ArrowUp, Camera, ChevronLeft, ChevronRight, LayoutGrid, Pause, Play, RefreshCw, Search, Trash2, X } from 'lucide-react'
+import L from 'leaflet'
+import 'leaflet/dist/leaflet.css'
 
-type CameraInfo = { id: string; slug: string; name: string; group: string; connected: boolean; featured: boolean; lat: number | null; lng: number | null; categories: string[]; approach: string; entry_direction: string; source: 'jogjaprov' | 'jogjakota' }
+type CameraInfo = { id: string | null; available: boolean; slug: string; name: string; camera_title: string | null; road_type: string; group: string; connected: boolean; featured: boolean; lat: number | null; lng: number | null; categories: string[]; approach: string; entry_direction: string; source: 'jogjaprov' | 'jogjakota' }
 type Counts = Record<string, number>
-type Region = { x: number; y: number; width: number; height: number }
+type Anchor = { x: number; y: number }
+type Region = { points: Anchor[] }
 type FrameSize = { width: number; height: number }
 type RecordingInfo = { id: number; status: string; started_at: string; stopped_at: string | null; crossed_counts: Counts; total_vehicles: number }
 type CameraStats = { status: string; error: string | null; source: string; region: Region; frame_size: FrameSize | null; visible_counts: Counts; recording: RecordingInfo | null; recording_active: boolean }
@@ -12,9 +15,10 @@ type MonitoringSnapshot = { active: boolean; status: string; batch_id: string | 
 type SessionHistoryItem = { batch_id: string; requested_at: string; started_at: string | null; stopped_at: string | null; paused_since: string | null; paused_seconds: number; active_seconds: number; active: boolean; status: string; camera_count: number; crossed_counts: Counts; total_vehicles: number }
 
 const API = ''
-const DIRECTIONS = ['Utara', 'Timur', 'Barat', 'Selatan', 'Barat daya', 'Tenggara']
+const DIRECTIONS = ['Utara', 'Timur', 'Selatan', 'Barat']
+const BEARINGS = [0, 90, 180, 270]
 const VEHICLE_CLASSES = ['Sepeda Motor', 'Mobil Penumpang', 'Bus', 'Truck']
-const DEFAULT_REGION: Region = { x: 0.25, y: 0.25, width: 0.5, height: 0.5 }
+const DEFAULT_REGION: Region = { points: [{ x: .25, y: .25 }, { x: .75, y: .25 }, { x: .75, y: .75 }, { x: .25, y: .75 }] }
 const CCTV_SOURCES = {
   jogjaprov: { label: 'CCTV Pemprov DIY', host: 'cctv.jogjaprov.go.id' },
   jogjakota: { label: 'CCTV Pemkot Yogyakarta', host: 'cctvjss.jogjakota.go.id' },
@@ -55,14 +59,13 @@ function cameraCountingLabel(camera: MonitoringCamera) {
   return camera.status === 'live' ? 'Preview' : camera.status
 }
 
-type Drag = { mode: 'draw' | 'move' | 'resize'; start: { x: number; y: number }; original: Region; corner?: string }
-
 function Player({ camera, region, draftRegion, editingRegion, frameSize, onRegionChange }: { camera: CameraInfo | null; region: Region; draftRegion: Region; editingRegion: boolean; frameSize: FrameSize; onRegionChange: (region: Region) => void }) {
   const [state, setState] = useState('Menghubungkan ke kamera')
   const svg = useRef<SVGSVGElement>(null)
-  const drag = useRef<Drag | null>(null)
+  const drag = useRef<number | null>(null)
   const url = camera ? `${API}/api/cameras/${encodeURIComponent(camera.slug)}/tracking.mjpeg?source=${camera.source}` : undefined
-  const activeRegion = editingRegion ? draftRegion : region
+  const points = (editingRegion ? draftRegion : region).points ?? []
+  const svgPoints = points.map(p => `${p.x * frameSize.width},${p.y * frameSize.height}`).join(' ')
 
   useEffect(() => setState(camera ? 'Menghubungkan ke kamera' : 'Pilih titik akses'), [camera?.slug, camera?.source])
 
@@ -79,45 +82,25 @@ function Player({ camera, region, draftRegion, editingRegion, frameSize, onRegio
   }
 
   const onPointerDown = (event: PointerEvent<SVGSVGElement>) => {
-    if (!editingRegion) return
+    if (!editingRegion || !event.isPrimary || event.button !== 0) return
     const point = pointerPosition(event)
     if (!point) return
     event.preventDefault()
     event.currentTarget.setPointerCapture(event.pointerId)
-    const corners: [string, number, number][] = [
-      ['nw', activeRegion.x, activeRegion.y],
-      ['ne', activeRegion.x + activeRegion.width, activeRegion.y],
-      ['sw', activeRegion.x, activeRegion.y + activeRegion.height],
-      ['se', activeRegion.x + activeRegion.width, activeRegion.y + activeRegion.height],
-    ]
-    const tolerance = 14 / Math.max(frameSize.width, frameSize.height)
-    const corner = corners.find(([, x, y]) => Math.hypot(point.x - Number(x), point.y - Number(y)) < tolerance)?.[0]
-    const inside = point.x >= activeRegion.x && point.x <= activeRegion.x + activeRegion.width && point.y >= activeRegion.y && point.y <= activeRegion.y + activeRegion.height
-    drag.current = { mode: corner ? 'resize' : inside ? 'move' : 'draw', start: point, original: activeRegion, corner }
-    if (!inside && !corner) onRegionChange({ x: point.x, y: point.y, width: 0, height: 0 })
+    const target = event.target as SVGElement
+    if (target.dataset.anchor !== undefined) {
+      drag.current = Number(target.dataset.anchor)
+    } else if (points.length < 64) {
+      const index = target.dataset.edge !== undefined ? Number(target.dataset.edge) + 1 : points.length
+      drag.current = index
+      onRegionChange({ points: [...points.slice(0, index), point, ...points.slice(index)] })
+    }
   }
 
   const onPointerMove = (event: PointerEvent<SVGSVGElement>) => {
-    const action = drag.current
+    if (!event.isPrimary || !editingRegion || drag.current === null) return
     const point = pointerPosition(event)
-    if (!action || !point) return
-    if (action.mode === 'move') {
-      const x = Math.max(0, Math.min(1 - action.original.width, action.original.x + point.x - action.start.x))
-      const y = Math.max(0, Math.min(1 - action.original.height, action.original.y + point.y - action.start.y))
-      onRegionChange({ ...action.original, x, y })
-      return
-    }
-
-    let anchor = action.start
-    if (action.mode === 'resize') {
-      anchor = {
-        x: action.corner?.includes('w') ? action.original.x + action.original.width : action.original.x,
-        y: action.corner?.includes('n') ? action.original.y + action.original.height : action.original.y,
-      }
-    }
-    const x = Math.min(anchor.x, point.x)
-    const y = Math.min(anchor.y, point.y)
-    onRegionChange({ x, y, width: Math.abs(point.x - anchor.x), height: Math.abs(point.y - anchor.y) })
+    if (point) onRegionChange({ points: points.map((p, i) => i === drag.current ? point : p) })
   }
 
   const onPointerUp = (event: PointerEvent<SVGSVGElement>) => {
@@ -129,13 +112,12 @@ function Player({ camera, region, draftRegion, editingRegion, frameSize, onRegio
     {camera ? <>
       <img key={url} className="tracking-feed" src={url} alt={`Deteksi kendaraan pada ${camera.name}`} onLoad={() => setState('Deteksi aktif')} onError={() => setState('Menyambungkan ulang')} />
       <svg ref={svg} className={`region-overlay${editingRegion ? ' is-editing' : ''}`} viewBox={`0 0 ${frameSize.width} ${frameSize.height}`} preserveAspectRatio="xMidYMid meet" onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp} onPointerCancel={onPointerUp}>
-        <rect x={activeRegion.x * frameSize.width} y={activeRegion.y * frameSize.height} width={activeRegion.width * frameSize.width} height={activeRegion.height * frameSize.height} rx="3" className="region-box" />
-        {editingRegion && <>
-          <circle cx={activeRegion.x * frameSize.width} cy={activeRegion.y * frameSize.height} r="9" className="region-handle" />
-          <circle cx={(activeRegion.x + activeRegion.width) * frameSize.width} cy={activeRegion.y * frameSize.height} r="9" className="region-handle" />
-          <circle cx={activeRegion.x * frameSize.width} cy={(activeRegion.y + activeRegion.height) * frameSize.height} r="9" className="region-handle" />
-          <circle cx={(activeRegion.x + activeRegion.width) * frameSize.width} cy={(activeRegion.y + activeRegion.height) * frameSize.height} r="9" className="region-handle" />
-        </>}
+        {points.length >= 3 ? <polygon points={svgPoints} className="region-box" /> : <polyline points={svgPoints} className="region-box" />}
+        {editingRegion && points.length >= 3 && points.map((p, i) => {
+          const next = points[(i + 1) % points.length]
+          return <line key={i} data-edge={i} x1={p.x * frameSize.width} y1={p.y * frameSize.height} x2={next.x * frameSize.width} y2={next.y * frameSize.height} stroke="transparent" strokeWidth="12" vectorEffect="non-scaling-stroke" />
+        })}
+        {editingRegion && points.map((p, i) => <circle key={i} data-anchor={i} cx={p.x * frameSize.width} cy={p.y * frameSize.height} r={Math.min(frameSize.width, frameSize.height) * .015} className="region-handle" />)}
       </svg>
       <div className="video-status"><span className={state === 'Deteksi aktif' ? 'status-dot live' : 'status-dot'} />{state === 'Deteksi aktif' ? 'LIVE · YOLO26N' : state}</div>
     </> : <div className="video-empty"><div className="empty-camera"><Camera size={24} /></div><strong>Pilih titik akses untuk memulai</strong><span>Video dan deteksi kendaraan akan ditampilkan di sini</span></div>}
@@ -143,33 +125,90 @@ function Player({ camera, region, draftRegion, editingRegion, frameSize, onRegio
   </div>
 }
 
-function CameraTile({ camera, active, onClick }: { camera: CameraInfo; active: boolean; onClick: () => void }) {
+function CameraTile({ camera, active, featured = false, onClick }: { camera: CameraInfo; active: boolean; featured?: boolean; onClick: () => void }) {
   const [version, setVersion] = useState(Date.now())
   const [failed, setFailed] = useState(false)
+  const [loaded, setLoaded] = useState(false)
   const source = CCTV_SOURCES[camera.source]
   useEffect(() => {
-    if (!active) return
+    if (!active || !camera.available) return
     const timer = window.setInterval(() => {
       setFailed(false)
       setVersion(Date.now())
     }, 15000)
     return () => window.clearInterval(timer)
-  }, [active])
+  }, [active, camera.available])
 
-  return <button className="camera-tile" onClick={onClick} aria-label={`Buka live ${camera.name}`}>
+  return <button className={`camera-tile${featured ? ' featured-camera' : ''}`} disabled={!camera.available} onClick={onClick} aria-label={camera.available ? `Buka live ${camera.name}` : `${camera.name}: ${camera.entry_direction}`}>
     <span className="tile-preview">
-      {!failed ? <img src={`${API}/api/cameras/${encodeURIComponent(camera.slug)}/snapshot.jpg?source=${camera.source}&v=${version}`} alt={`Cuplikan CCTV ${camera.name}`} loading="lazy" onError={() => setFailed(true)} /> : <span className="tile-placeholder"><Camera size={27} /><small>Preview belum tersedia</small></span>}
-      <span className="tile-play"><Play size={18} fill="currentColor" /></span>
-      <span className={`tile-live ${camera.connected ? '' : 'is-offline'}`}><i />{camera.connected ? 'LIVE' : 'OFFLINE'}</span>
-      <span className="tile-source">{source.label}</span>
+      {camera.available && !failed ? <img src={`${API}/api/cameras/${encodeURIComponent(camera.slug)}/snapshot.jpg?source=${camera.source}&v=${version}`} alt={`Cuplikan CCTV ${camera.name}`} loading="lazy" onLoad={() => setLoaded(true)} onError={() => { setFailed(true); setLoaded(false) }} /> : <span className="tile-placeholder"><Camera size={27} /><small>{camera.available ? 'Cuplikan gagal dimuat' : 'CCTV belum tersedia'}</small></span>}
+      {camera.available && <span className="tile-play"><Play size={18} fill="currentColor" /></span>}
+      <span className={`tile-live ${loaded ? '' : 'is-offline'}`}>{loaded ? 'Cuplikan' : !camera.available ? 'Belum tersedia' : failed ? 'Gangguan' : 'Menunggu gambar'}</span>
     </span>
-    <span className="tile-caption"><span><strong>{camera.name}</strong><small>{camera.approach} · {camera.entry_direction}</small></span><span className="tile-arrow"><ArrowUpRight size={15} /></span></span>
+    <span className="tile-caption"><span>{featured && <small>Koridor {camera.approach.toLowerCase()}</small>}<strong>{camera.name}</strong><small>{camera.entry_direction}</small></span></span>
+    {featured ? <span className="watch-camera"><Play size={14} fill="currentColor" /> Buka kamera</span> : <span className="tile-tags"><span>{camera.approach}</span>{camera.available && <span>{source.label}</span>}</span>}
   </button>
+}
+
+function CameraSlider({ cameras, active, onOpen }: { cameras: CameraInfo[]; active: boolean; onOpen: (c: CameraInfo) => void }) {
+  const [index, setIndex] = useState(0)
+  const [paused, setPaused] = useState(() => window.matchMedia('(prefers-reduced-motion: reduce)').matches)
+  const [focused, setFocused] = useState(false)
+  const count = cameras.length
+  useEffect(() => {
+    if (!active || paused || focused || count < 2) return
+    const timer = window.setInterval(() => {
+      if (!document.hidden) setIndex(i => (i + 1) % count)
+    }, 10000)
+    return () => window.clearInterval(timer)
+  }, [active, paused, focused, count])
+  const camera = cameras[index % count]
+  return <section className="camera-slider" aria-label="Cuplikan kamera">
+    <div onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}>
+      <CameraTile key={camera.slug} camera={camera} featured active={active} onClick={() => onOpen(camera)} />
+    </div>
+    {count > 1 && <div className="slide-controls">
+      <span>{index % count + 1} / {count}</span>
+      <button aria-label="Kamera sebelumnya" onClick={() => setIndex(i => (i + count - 1) % count)}><ChevronLeft size={17} /></button>
+      <button aria-label={paused ? 'Lanjutkan pergantian kamera' : 'Jeda pergantian kamera'} onClick={() => setPaused(value => !value)}>{paused ? <Play size={15} /> : <Pause size={15} />}</button>
+      <button aria-label="Kamera berikutnya" onClick={() => setIndex(i => (i + 1) % count)}><ChevronRight size={17} /></button>
+    </div>}
+  </section>
+}
+
+function CorridorMap({ cameras, onOpen }: { cameras: CameraInfo[]; onOpen: (camera: CameraInfo) => void }) {
+  const container = useRef<HTMLDivElement>(null)
+  const onOpenRef = useRef(onOpen)
+  useEffect(() => { onOpenRef.current = onOpen }, [onOpen])
+  const points = useMemo(() => cameras.filter((c): c is CameraInfo & { lat: number; lng: number } =>
+    c.lat !== null && Number.isFinite(c.lat) && Math.abs(c.lat) <= 90 && c.lng !== null && Number.isFinite(c.lng) && Math.abs(c.lng) <= 180), [cameras])
+  useEffect(() => {
+    if (!container.current) return
+    const map = L.map(container.current, { scrollWheelZoom: false, zoomAnimation: false })
+    if (points.length) map.fitBounds(points.map(c => [c.lat, c.lng]), { padding: [24, 24], maxZoom: 15, animate: false })
+    else map.setView([-7.8, 110.37], 12)
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      maxZoom: 19, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
+    }).addTo(map)
+    for (const camera of points) {
+      const label = document.createElement('span')
+      label.textContent = camera.name + (camera.available ? '' : ' (belum tersedia)')
+      const marker = L.marker([camera.lat, camera.lng], { title: label.textContent, alt: label.textContent,
+        icon: L.divIcon({ className: `corridor-pin${camera.available ? '' : ' unavailable'}`, iconSize: [28, 28] }),
+        keyboard: camera.available,
+      }).addTo(map).bindTooltip(label)
+      if (camera.available) marker.on('click', () => onOpenRef.current(camera))
+    }
+    const observer = new ResizeObserver(() => map.invalidateSize())
+    observer.observe(container.current)
+    return () => { observer.disconnect(); map.remove() }
+  }, [points])
+  return <aside className="corridor-map" aria-label="Peta titik CCTV Yogyakarta"><div className="map-canvas" ref={container} /></aside>
 }
 
 function App() {
   const [page, setPage] = useState<'live' | 'monitoring'>('live')
-  const [cameras, setCameras] = useState<CameraInfo[]>([])
+  const [catalog, setCameras] = useState<CameraInfo[]>([])
   const [selected, setSelected] = useState<CameraInfo | null>(null)
   const [search, setSearch] = useState('')
   const [direction, setDirection] = useState('Semua koridor')
@@ -191,25 +230,7 @@ function App() {
   const [loadingMoreSessions, setLoadingMoreSessions] = useState(false)
   const [hasMoreSessions, setHasMoreSessions] = useState(false)
   const [deletingBatchId, setDeletingBatchId] = useState<string | null>(null)
-  const [visibleSessionCount, setVisibleSessionCount] = useState(1)
-  const sessionListRef = useRef<HTMLDivElement>(null)
-
-  useEffect(() => {
-    const list = sessionListRef.current
-    if (!list) return
-    const update = () => {
-      const firstCard = list.querySelector<HTMLElement>('.session-history-item')
-      if (!firstCard) { setVisibleSessionCount(1); return }
-      const gap = parseFloat(getComputedStyle(list).columnGap) || 8
-      const cardWidth = firstCard.getBoundingClientRect().width
-      const count = Math.max(1, Math.floor((list.clientWidth + gap) / (cardWidth + gap)))
-      setVisibleSessionCount(sessions.length > count ? Math.max(1, Math.floor((list.clientWidth - 150 + gap) / (cardWidth + gap))) : count)
-    }
-    const observer = new ResizeObserver(update)
-    observer.observe(list)
-    update()
-    return () => observer.disconnect()
-  }, [sessions.length, page])
+  const [monitorState, setMonitorState] = useState<'loading' | 'ready' | 'error'>('loading')
 
   const loadCameras = () => {
     setLoading(true)
@@ -229,12 +250,16 @@ function App() {
       try {
         const url = selectedBatchId ? `${API}/api/monitoring?batch_id=${encodeURIComponent(selectedBatchId)}` : `${API}/api/monitoring`
         const response = await fetch(url)
+        if (!stopped && response.status === 404 && selectedBatchId) { setSelectedBatchId(null); return }
+        if (!response.ok) throw new Error()
         if (response.ok && !stopped) {
           const snapshot: MonitoringSnapshot = await response.json()
+          if (stopped) return
+          setMonitorState('ready')
           setMonitoring(snapshot)
           if (!selectedBatchId && snapshot.batch_id) setSelectedBatchId(snapshot.batch_id)
         }
-      } catch { /* Keep the last server-reported monitoring state. */ }
+      } catch { if (!stopped) setMonitorState('error') }
     }
     refresh()
     const timer = window.setInterval(refresh, 1000)
@@ -261,6 +286,7 @@ function App() {
     if (!selected) { setStats(null); return }
     setStats(null)
     let stopped = false
+    let timer: number | undefined
     const refresh = async () => {
       try {
         const response = await fetch(`${API}/api/cameras/${encodeURIComponent(selected.slug)}/stats?source=${selected.source}`)
@@ -276,32 +302,38 @@ function App() {
             editingRegionRef.current = false
             editingSourceRef.current = null
             setEditingRegion(false)
-            setRecordError('Sumber kamera berubah. Perubahan kotak dibatalkan; silakan atur ulang.')
+            setRecordError('Sumber kamera berubah. Silakan atur ulang area.')
           }
           if (value.frame_size) setFrameSize(value.frame_size)
         }
       } catch { /* Retain the last known status while the feed reconnects. */ }
+      finally { if (!stopped) timer = window.setTimeout(refresh, 500) }
     }
     refresh()
-    const timer = window.setInterval(refresh, 1500)
-    return () => { stopped = true; window.clearInterval(timer) }
+    return () => { stopped = true; window.clearTimeout(timer) }
   }, [selected?.slug, selected?.source])
 
   const saveRegion = async () => {
     if (!selected) return
-    if (draftRegion.width < 0.03 || draftRegion.height < 0.03) {
-      setRecordError('Area hitung terlalu kecil. Besarkan kotaknya sebelum menyimpan.')
+    if (draftRegion.points.length < 3) {
+      setRecordError('Tandai minimal tiga titik sebelum menyimpan.')
       return
     }
     const source = editingSourceRef.current ?? stats?.source ?? selected.source
-    const response = await fetch(`${API}/api/cameras/${encodeURIComponent(selected.slug)}/region?source=${source}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(draftRegion) })
+    let response: Response
+    try {
+      response = await fetch(`${API}/api/cameras/${encodeURIComponent(selected.slug)}/region?source=${source}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(draftRegion) })
+    } catch { setRecordError('Koneksi terputus. Titik masih ada di editor; coba simpan lagi.'); return }
     if (!response.ok) {
       if (response.status === 409) {
         editingRegionRef.current = false
         editingSourceRef.current = null
         setEditingRegion(false)
-        setRecordError('Sumber kamera berubah. Perubahan kotak dibatalkan; silakan atur ulang.')
-      } else setRecordError('Area hitung gagal disimpan')
+        setRecordError('Sumber kamera berubah. Silakan atur ulang area.')
+      } else {
+        const error = await response.json().catch(() => null)
+        setRecordError(typeof error?.detail === 'string' ? error.detail : 'Area hitung gagal disimpan. Periksa titik lalu coba lagi.')
+      }
       return
     }
     const saved = await response.json()
@@ -316,7 +348,7 @@ function App() {
   const startEditingRegion = () => {
     editingRegionRef.current = true
     editingSourceRef.current = stats?.source ?? null
-    setDraftRegion(region)
+    setDraftRegion(region.points ? region : { points: [] })
     setRecordError('')
     setEditingRegion(true)
   }
@@ -377,14 +409,17 @@ function App() {
     } finally { setDeletingBatchId(null) }
   }
 
-  const filtered = useMemo(() => cameras.filter(camera => (direction === 'Semua koridor' || camera.approach === direction) && `${camera.name} ${camera.approach} ${camera.entry_direction}`.toLowerCase().includes(search.toLowerCase())), [cameras, direction, search])
+  const filtered = useMemo(() => catalog.filter(camera => (direction === 'Semua koridor' || camera.approach === direction) && `${camera.name} ${camera.approach} ${camera.entry_direction}`.toLowerCase().includes(search.toLowerCase())), [catalog, direction, search])
+  const cameras = monitoring.batch_id
+    ? monitoring.cameras.map(row => catalog.find(c => c.slug === row.slug) ?? { slug: row.slug, name: row.slug.replaceAll('-', ' '), approach: 'Arsip', entry_direction: row.source })
+    : catalog.filter(c => c.available)
   const resultsBySlug = new Map(monitoring.cameras.map(camera => [camera.slug, camera]))
   const activeSession = sessions.find(session => session.active)
   const activeBatchId = activeSession?.batch_id ?? (monitoring.active ? monitoring.batch_id : null)
   const selectedSession = sessions.find(session => session.batch_id === monitoring.batch_id)
   const totalMonitored = monitoring.cameras.reduce((total, camera) => total + camera.total_vehicles, 0)
   const readyCameras = monitoring.cameras.filter(camera => camera.counting_status === 'ready' || camera.counting_status === 'recording').length
-  const failedCameras = monitoring.cameras.filter(camera => camera.status === 'error').length
+  const failedCameras = monitoring.cameras.filter(camera => camera.counting_status === 'error' || camera.status === 'error').length
   const batchStatusLabel: Record<string, string> = { preparing: 'Menyiapkan', recording: 'Menghitung', paused: 'Dijeda', stopped: 'Selesai', interrupted: 'Terputus' }
   const activeCctvSource = stats?.source === 'jogjakota'
     ? CCTV_SOURCES.jogjakota
@@ -398,13 +433,31 @@ function App() {
     setSelected(null)
     setRecordError('')
   }
+  const openCamera = (camera: CameraInfo) => {
+    closeCamera()
+    setRegion(DEFAULT_REGION)
+    setDraftRegion(DEFAULT_REGION)
+    setPage('live')
+    setSelected(camera)
+  }
+  const availableCameras = filtered.filter(camera => camera.available)
 
   useEffect(() => {
-    if (!selected) return
-    const onKeyDown = (event: KeyboardEvent) => { if (event.key === 'Escape') closeCamera() }
+    if (!selected && !showAllSessions) return
+    const previous = document.activeElement as HTMLElement | null
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]')
+    dialog?.querySelector<HTMLElement>('.modal-close')?.focus()
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') { closeCamera(); setShowAllSessions(false) }
+      if (event.key !== 'Tab' || !dialog) return
+      const focusable = dialog.querySelectorAll<HTMLElement>('button:not(:disabled), a[href], input')
+      const first = focusable[0], last = focusable[focusable.length - 1]
+      if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus() }
+      if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus() }
+    }
     window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [selected])
+    return () => { window.removeEventListener('keydown', onKeyDown); previous?.focus() }
+  }, [selected, showAllSessions])
 
   return <div className="app-shell">
     <section className="app-main">
@@ -414,36 +467,76 @@ function App() {
           <button className={page === 'live' ? 'nav-active' : ''} aria-current={page === 'live' ? 'page' : undefined} onClick={() => { setPage('live'); closeCamera() }}><LayoutGrid size={17} /><span>Kamera</span></button>
           <button className={page === 'monitoring' ? 'nav-active' : ''} aria-current={page === 'monitoring' ? 'page' : undefined} onClick={() => { closeCamera(); setPage('monitoring') }}><Activity size={17} /><span>Pemantauan</span>{monitoring.active && <b className="nav-live-dot" />}</button>
         </nav>
-        <div className="header-location"><span className="location-pulse" />YOGYAKARTA · DIY</div>
+        <label className="top-search"><Search size={17} /><input type="search" value={search} onChange={event => { setPage('live'); setSearch(event.target.value) }} placeholder="Cari jalan atau simpang" aria-label="Cari jalan atau simpang" /></label>
       </header>
 
       <main className={`main-screen ${page === 'live' ? 'show-live' : 'show-monitoring'}`}>
       {page === 'live' && <section className="live-page">
-        <div className="camera-library-heading"><div><span className="section-label">PUSAT KAMERA</span><h1>Live camera</h1><p>Pilih titik CCTV untuk membuka live view dengan deteksi YOLO.</p></div><div className="library-tools"><span className="camera-count"><i />{cameras.length} TITIK AKSES</span><button className="icon-button" title="Segarkan daftar kamera" onClick={loadCameras} disabled={loading}><RefreshCw size={15} className={loading ? 'spin' : ''} /></button></div></div>
-        <label className="top-search"><Search size={18} /><input value={search} onChange={event => setSearch(event.target.value)} placeholder="Cari kamera atau koridor..." aria-label="Cari kamera atau koridor" /></label>
-        <div className="camera-filters"><button className={direction === 'Semua koridor' ? 'filter-active' : ''} onClick={() => setDirection('Semua koridor')}>Semua</button>{DIRECTIONS.map(name => <button key={name} className={direction === name ? 'filter-active' : ''} onClick={() => setDirection(name)}>{name}</button>)}</div>
-        {loading ? <div className="grid-message">Memuat kamera…</div> : error ? <div className="grid-message error"><AlertCircle size={18} />{error}</div> : filtered.length ? <div className="camera-grid">{filtered.map(camera => <CameraTile key={camera.slug} camera={camera} active={!selected} onClick={() => { editingRegionRef.current = false; editingSourceRef.current = null; setSelected(camera); setRegion(DEFAULT_REGION); setDraftRegion(DEFAULT_REGION); setEditingRegion(false); setRecordError('') }} />)}</div> : <div className="grid-message">Tidak ada kamera pada koridor ini.</div>}
+        <div className="gallery-toolbar">
+          <div className="camera-library-heading"><h1>Kamera koridor</h1><button className="icon-button" aria-label="Segarkan daftar kamera" onClick={loadCameras} disabled={loading}><RefreshCw size={16} className={loading ? 'spin' : ''} /></button></div>
+          <div className="camera-filters" role="group" aria-label="Filter arah koridor">{['Semua koridor', ...DIRECTIONS].map((name, i) => <button key={name} aria-pressed={direction === name} onClick={() => setDirection(name)}><span>{i ? <ArrowUp size={24} style={{transform: `rotate(${BEARINGS[i - 1]}deg)`}} /> : <LayoutGrid size={22} />}</span>{i ? name : 'Semua'}</button>)}</div>
+        </div>
+        {loading ? <div className="grid-message" role="status">Memuat katalog CCTV…</div> : error ? <div className="grid-message error" role="alert"><AlertCircle size={18} />{error}. Coba segarkan daftar.</div> : !filtered.length ? <div className="grid-message">Tidak ada kamera yang cocok. Coba nama lain atau pilih Semua.</div> : <>
+          <div className={availableCameras.length ? 'spotlight-row' : ''}>
+            {!!availableCameras.length && <CameraSlider key={availableCameras.map(c => c.slug).join(':')} cameras={availableCameras} active={!selected} onOpen={openCamera} />}
+            <CorridorMap cameras={filtered} onOpen={openCamera} />
+          </div>
+          {DIRECTIONS.map(name => {
+            const group = filtered.filter(camera => camera.approach === name)
+            return group.length > 0 && <section key={name} className="gallery"><div className="shelf-heading"><h2>Koridor {name}</h2></div><div className="camera-grid">{group.map(camera => <CameraTile key={camera.slug} camera={camera} active={!selected} onClick={() => openCamera(camera)} />)}</div></section>
+          })}
+        </>}
       </section>}
 
       {page === 'monitoring' && <section className="monitoring-page">
-        <div className="monitoring-heading"><div><span className="section-label">PEMANTAUAN TERPADU</span><h1>Volume kendaraan</h1><p>{selectedSession ? `${sessionDate(selectedSession)} · ${sessionTimeRange(selectedSession)} · ${selectedSession.status === 'recording' ? 'Menghitung' : selectedSession.status === 'preparing' ? 'Menunggu semua kamera siap' : selectedSession.status === 'paused' ? 'Dijeda sampai semua kamera siap' : selectedSession.status === 'interrupted' ? 'Terputus' : 'Selesai'}` : 'Pilih sesi di riwayat atau mulai Record baru'}</p></div><button className={`button record-button ${activeBatchId ? 'stop-button' : 'primary-button'}`} disabled={monitoringBusy || (!activeBatchId && cameras.length === 0)} onClick={toggleMonitoring}><span className={activeBatchId ? 'record-dot active' : 'record-dot'} />{monitoringBusy ? 'Memproses…' : activeBatchId ? 'Stop sesi aktif' : 'Record semua kamera'}</button></div>
-        {recordError && <p className="inline-error"><AlertCircle size={15} />{recordError}</p>}
-        <section className="session-history" aria-label="Riwayat sesi Record">
-          <div className="session-history-heading"><div><span className="section-label">ARSIP RECORD</span><strong>Riwayat sesi · {sessions.length}</strong></div><span>PILIH SESI UNTUK MELIHAT HASIL</span></div>
-          <div className="session-history-list" ref={sessionListRef}>{sessions.length ? <>
-            {sessions.slice(0, visibleSessionCount).map(session => <SessionCard key={session.batch_id} session={session} selected={session.batch_id === selectedBatchId} onSelect={() => setSelectedBatchId(session.batch_id)} onDelete={() => deleteSession(session)} deleting={deletingBatchId === session.batch_id} />)}
-            {sessions.length > visibleSessionCount && <button className="session-more" onClick={() => setShowAllSessions(true)}>Lihat selengkapnya <ChevronRight size={15} /></button>}
-          </> : <div className="session-history-empty">Belum ada sesi. Tekan Record untuk memulai sesi pertama.</div>}</div>
-        </section>
-        <div className="monitoring-summary"><article className="summary-total"><span>TOTAL KENDARAAN MELINTAS</span><strong>{monitoring.batch_id ? totalMonitored.toLocaleString('id-ID') : '—'}</strong><small>{monitoring.cameras.length} titik · sesi terpilih</small></article><article><span>KAMERA SIAP</span><strong>{readyCameras}<small> / {monitoring.cameras.length || cameras.length}</small></strong></article><article><span>GANGGUAN SUMBER</span><strong className={failedCameras ? 'has-errors' : ''}>{failedCameras}</strong></article><article><span>STATUS SESI</span><strong className={monitoring.status === 'recording' ? 'session-running' : ''}>{batchStatusLabel[monitoring.status] ?? 'Belum dimulai'}</strong></article></div>
-        <section className="results-card"><div className="results-heading"><div><span className="section-label">HASIL PER TITIK</span><strong>Penghitungan real-time</strong></div><span className="results-refresh"><i className={monitoring.status === 'recording' ? 'source-dot is-pulsing' : 'source-dot'} />{monitoring.status === 'recording' ? 'SEMUA KAMERA SIAP · MENGHITUNG' : monitoring.status === 'paused' ? 'DIJEDA · MENUNGGU PEMULIHAN' : monitoring.status === 'preparing' ? 'MENUNGGU SEMUA KAMERA' : 'HASIL SESI'}</span></div><div className="results-table-wrap"><table className="results-table"><thead><tr><th>TITIK KAMERA</th><th>STATUS</th><th>SEPEDA MOTOR</th><th>MOBIL</th><th>BUS</th><th>TRUK</th><th>TOTAL</th></tr></thead><tbody>{cameras.map(camera => { const result = resultsBySlug.get(camera.slug); return <tr key={camera.slug}><td><strong>{camera.name}</strong><small>{camera.approach} · {camera.entry_direction}</small></td><td><span className={`table-status ${result?.counting_status === 'recording' || result?.counting_status === 'ready' ? 'online' : result?.counting_status === 'error' ? 'offline' : ''}`}><i />{result ? cameraCountingLabel(result) : 'Menunggu'}</span>{result?.error && <small className="table-error" title={result.error}>{result.error}</small>}</td>{VEHICLE_CLASSES.map(name => <td className="number-cell" key={name}>{monitoring.batch_id ? result?.crossed_counts[name] ?? 0 : '—'}</td>)}<td className="total-cell">{monitoring.batch_id ? result?.total_vehicles ?? 0 : '—'}</td></tr> })}</tbody></table>{!cameras.length && <div className="list-message">Memuat daftar kamera…</div>}</div><div className="results-foot"><span>Hitungan dijeda jika satu kamera belum siap.</span><span>PEJALAN KAKI TIDAK TERMASUK TOTAL KENDARAAN</span></div></section>
+        <header className="monitoring-heading"><div><h1>Pemantauan</h1><p>{selectedSession ? `${sessionDate(selectedSession)} · ${sessionTimeRange(selectedSession)}` : 'Volume kendaraan di koridor Yogyakarta'}</p></div>
+          <button className={`button record-button ${activeBatchId ? 'stop-button' : 'primary-button'}`} disabled={monitoringBusy || monitorState !== 'ready' || (!activeBatchId && !catalog.some(c => c.available))} onClick={toggleMonitoring}><span className={activeBatchId ? 'record-dot active' : 'record-dot'} />{monitoringBusy ? 'Memproses…' : activeBatchId ? 'Hentikan sesi aktif' : 'Mulai pemantauan'}</button>
+        </header>
+        {(recordError || monitorState === 'error' || error) && <p className="inline-error" role="alert"><AlertCircle size={16} />{recordError || error || 'Status sesi belum dapat diperbarui. Mencoba lagi…'}</p>}
+        <div className="monitor-layout"><div className="monitor-content">
+          <section className="volume-sheet" aria-label="Ringkasan sesi">
+            <div className="volume-lead"><span>{monitorState === 'loading' ? 'Memuat sesi…' : batchStatusLabel[monitoring.status] || 'Belum ada sesi'}</span>
+              {monitoring.batch_id ? <><strong>{totalMonitored.toLocaleString('id-ID')}</strong><p>kendaraan melintas</p></> : <><h2>Siap menghitung arus jalan.</h2><p>Mulai sesi untuk menghitung kendaraan yang masuk ke area hitung tiap kamera.</p></>}
+            </div>
+            <dl className="volume-facts"><div><dt>{monitoring.active ? 'Kamera siap' : 'Kamera peserta'}</dt><dd>{monitoring.active ? `${readyCameras} / ${monitoring.cameras.length}` : monitoring.batch_id ? monitoring.cameras.length : loading || error ? '…' : cameras.length}</dd></div>
+              <div><dt>Durasi hitung</dt><dd>{monitoring.batch_id ? durationLabel(monitoring.active_seconds) : 'Belum mulai'}</dd></div>
+              {monitoring.active && <div><dt>Kamera bermasalah</dt><dd>{failedCameras}</dd></div>}
+            </dl>
+          </section>
+          <section className="corridor-results"><h2>{monitoring.batch_id ? 'Hasil per koridor' : 'Cakupan kamera'}</h2>
+            <p>{monitoring.batch_id ? 'Buka koridor untuk melihat hitungan per titik dan jenis kendaraan.' : 'Titik CCTV yang tersedia untuk sesi berikutnya, dikelompokkan berdasarkan arah.'}</p>
+            {!cameras.length && <p role="status">{loading ? 'Memuat kamera…' : 'Belum ada kamera yang tersedia.'}</p>}
+            {!monitoring.batch_id && cameras.length > 0 && <div className="coverage-sheet"><table className="coverage-table" aria-label="Cakupan kamera per koridor">
+              <thead><tr><th scope="col">Koridor</th><th scope="col">Ruas jalan</th><th scope="col">Titik CCTV</th></tr></thead>
+              {DIRECTIONS.map(direction => {
+                const group = catalog.filter(camera => camera.available && camera.approach === direction)
+                return group.length > 0 && <tbody key={direction}>{group.map((camera, index) => <tr key={camera.slug}>
+                  {index === 0 && <th scope="rowgroup" rowSpan={group.length}>{direction}<small>{group.length} kamera</small></th>}
+                  <th scope="row">{camera.name}<small>{camera.road_type}</small></th>
+                  <td>{camera.camera_title || 'Nama titik belum tersedia'}</td>
+                </tr>)}</tbody>
+              })}
+            </table></div>}
+            {monitoring.batch_id && [...DIRECTIONS, 'Arsip'].map((direction, i) => {
+              const group = cameras.filter(c => c.approach === direction)
+              if (!group.length) return null
+              const total = group.reduce((n, c) => n + (resultsBySlug.get(c.slug)?.total_vehicles ?? 0), 0)
+              return <details className="corridor-detail" key={direction}><summary><span className="bearing-icon"><ArrowUp size={20} style={{ transform: `rotate(${BEARINGS[i] || 0}deg)` }} /></span><strong>{direction}</strong><small>{group.length} kamera</small>{monitoring.batch_id && <b>{total.toLocaleString('id-ID')} kendaraan</b>}<ChevronRight size={18} /></summary>
+                <ul>{group.map(c => { const row = resultsBySlug.get(c.slug); return <li key={c.slug}><div><strong>{c.name}</strong><small>{c.entry_direction}</small></div>{row && <div className="corridor-count"><strong>{row.total_vehicles.toLocaleString('id-ID')} kendaraan</strong><small>{VEHICLE_CLASSES.map((k, i) => `${['Motor','Mobil','Bus','Truk'][i]} ${row.crossed_counts[k] ?? 0}`).join(' · ')}</small><small>{row.error || cameraCountingLabel(row)}</small></div>}</li> })}</ul>
+              </details>
+            })}
+          </section>
+        </div><aside className="session-rail" aria-label="Riwayat sesi"><h2>Riwayat sesi</h2>
+          {sessions.length ? <>{sessions.slice(0, 3).map(session => <SessionCard key={session.batch_id} session={session} selected={session.batch_id === selectedBatchId} onSelect={() => setSelectedBatchId(session.batch_id)} onDelete={() => deleteSession(session)} deleting={deletingBatchId === session.batch_id} />)}
+            {sessions.length > 3 && <button className="session-more" onClick={() => setShowAllSessions(true)}>Lihat seluruh sesi <ChevronRight size={16} /></button>}</> : <p>Belum ada sesi tersimpan. Riwayat akan muncul di sini setelah Anda memulai pemantauan.</p>}
+        </aside></div>
       </section>}
       </main>
     </section>
 
       {showAllSessions && <div className="session-dialog-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) setShowAllSessions(false) }}>
         <section className="session-dialog" role="dialog" aria-modal="true" aria-label="Seluruh riwayat sesi">
-          <header className="session-dialog-heading"><div><span className="section-label">ARSIP RECORD</span><h2>Seluruh sesi · {sessions.length}</h2></div><button className="modal-close" aria-label="Tutup riwayat sesi" onClick={() => setShowAllSessions(false)}><X size={18} /></button></header>
+          <header className="session-dialog-heading"><div><h2>Riwayat pemantauan</h2><small>{sessions.length} sesi tersimpan</small></div><button className="modal-close" aria-label="Tutup riwayat sesi" onClick={() => setShowAllSessions(false)}><X size={18} /></button></header>
           <div className="session-dialog-list">{sessions.map(session => <SessionCard key={session.batch_id} session={session} selected={session.batch_id === selectedBatchId} onSelect={() => { setSelectedBatchId(session.batch_id); setShowAllSessions(false) }} onDelete={() => deleteSession(session)} deleting={deletingBatchId === session.batch_id} />)}</div>
           {hasMoreSessions && <button className="session-load-more" onClick={loadMoreSessions} disabled={loadingMoreSessions}>{loadingMoreSessions ? 'Memuat…' : 'Muat sesi berikutnya'}</button>}
         </section>
@@ -451,9 +544,26 @@ function App() {
 
       {selected && page === 'live' && <div className="camera-modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) closeCamera() }}>
       <section className="camera-modal" role="dialog" aria-modal="true" aria-label={`Live ${selected.name}`}>
-        <header className="modal-heading"><div><span className="section-label">LIVE CAMERA · {selected.approach.toUpperCase()}</span><h2>{selected.name}</h2><p>{selected.entry_direction}</p>{activeCctvSource && <span className="modal-source">SUMBER AKTIF · {activeCctvSource.label} · <a href={`https://${activeCctvSource.host}`} target="_blank" rel="noreferrer">{activeCctvSource.host}</a></span>}</div><div className="modal-heading-actions"><span className={`connection-badge ${stats?.status === 'live' ? 'is-live' : ''}`}><i />{stats?.status === 'live' ? 'LIVE · YOLO26N' : stats?.status === 'error' ? 'GANGGUAN' : 'MENGHUBUNGKAN'}</span><button className="modal-close" aria-label="Tutup live camera" onClick={closeCamera}><X size={19} /></button></div></header>
-        <div className="modal-content"><div className="modal-video-column"><div className="modal-video"><Player camera={selected} region={region} draftRegion={draftRegion} editingRegion={editingRegion} frameSize={frameSize} onRegionChange={setDraftRegion} /></div><div className="modal-video-controls">{selected.lat !== null && selected.lng !== null && <a className="map-link" href={`https://maps.google.com/?q=${selected.lat},${selected.lng}`} target="_blank" rel="noreferrer">Buka lokasi <ArrowUpRight size={14} /></a>}<span className="control-divider" />{editingRegion ? <><button className="button secondary-button" onClick={cancelEditingRegion}>Batal</button><button className="button primary-button" onClick={saveRegion}>Simpan area</button></> : <button className="button secondary-button" onClick={startEditingRegion}>Atur area hitung</button>}</div>{editingRegion && <p className="inline-hint">Tarik pada gambar untuk menggambar area; tarik bagian dalam untuk memindahkan, atau tarik sudut untuk mengubah ukurannya.</p>}{recordError && <p className="inline-error"><AlertCircle size={15} />{recordError}</p>}</div>
-          <aside className="modal-stats"><div className="modal-stat-heading"><span className="section-label">DETEKSI SAAT INI</span><strong>{Object.values(stats?.visible_counts ?? {}).reduce((sum, count) => sum + count, 0)}<small> objek terlihat</small></strong></div>{VEHICLE_CLASSES.map(name => <div className="modal-stat-row" key={name}><span>{name}</span><strong>{stats?.visible_counts[name] ?? 0}</strong></div>)}<div className="modal-stat-row other-objects"><span>Pejalan kaki</span><strong>{stats?.visible_counts['Pejalan Kaki'] ?? 0}</strong></div><div className="modal-stat-row other-objects"><span>Kendaraan non-motor</span><strong>{stats?.visible_counts.Unmotorized ?? 0}</strong></div><div className="model-caption"><Activity size={15} /><span>YOLO26n <small>· deteksi per frame</small></span></div></aside>
+        <header className="modal-heading"><div><span className="section-label">Koridor {selected.approach}</span><h2>{selected.name}</h2><p>{selected.entry_direction}</p></div><button className="modal-close" aria-label="Tutup live camera" onClick={closeCamera}><X size={19} /></button></header>
+        <div className="modal-content"><div className="modal-video-column">
+          <div className="modal-video"><Player camera={selected} region={region} draftRegion={draftRegion} editingRegion={editingRegion} frameSize={frameSize} onRegionChange={value => { setDraftRegion(value); setRecordError('') }} /></div>
+          <div className="modal-video-controls">
+            {selected.lat !== null && selected.lng !== null && <a className="map-link" href={`https://maps.google.com/?q=${selected.lat},${selected.lng}`} target="_blank" rel="noreferrer">Buka lokasi <ArrowUpRight size={14} /></a>}
+            {editingRegion ? <>
+              <button className="button secondary-button" disabled={!draftRegion.points.length} onClick={() => { setDraftRegion({ points: [] }); setRecordError('') }}>Gambar ulang</button>
+              <button className="button secondary-button" disabled={!draftRegion.points.length} onClick={() => { setDraftRegion({ points: draftRegion.points.slice(0, -1) }); setRecordError('') }}>Hapus titik terakhir</button>
+              <button className="button secondary-button" onClick={cancelEditingRegion}>Batal</button>
+              <button className="button primary-button" disabled={draftRegion.points.length < 3} onClick={saveRegion}>Simpan area</button>
+            </> : <button className="button secondary-button" onClick={startEditingRegion}>Atur area hitung</button>}
+          </div>
+          {editingRegion && <p className="inline-hint">{draftRegion.points.length}/64 titik. Pilih Gambar ulang, lalu ketuk tepian jalan secara berurutan. Area menutup otomatis setelah tiga titik. Geser titik untuk mengoreksi, atau ketuk garis untuk menyisipkan titik.</p>}
+          {recordError && <p className="inline-error" role="alert"><AlertCircle size={15} />{recordError}</p>}
+        </div>
+          <aside className="modal-stats" aria-label="Deteksi saat ini">
+            <div className="modal-stat-heading"><span className="section-label">Objek di dalam area</span><strong>{stats?.status === 'live' ? Object.values(stats.visible_counts).reduce((sum, count) => sum + count, 0) : '–'}</strong><small>{stats?.status === 'live' ? 'Pada frame terakhir' : stats?.status === 'error' ? stats.error || 'Sumber terganggu' : 'Menunggu frame kamera'}</small></div>
+            <dl className="object-counts">{[...VEHICLE_CLASSES, 'Pejalan Kaki', 'Unmotorized'].map(name => <div key={name}><dt>{name === 'Unmotorized' ? 'Non-motor' : name === 'Truck' ? 'Truk' : name}</dt><dd>{stats?.status === 'live' ? stats.visible_counts[name] ?? 0 : '–'}</dd></div>)}</dl>
+            {activeCctvSource && <a className="map-link" href={`https://${activeCctvSource.host}`} target="_blank" rel="noreferrer">{activeCctvSource.label}<ArrowUpRight size={14} /></a>}
+          </aside>
         </div>
       </section>
     </div>}

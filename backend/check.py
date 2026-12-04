@@ -4,12 +4,11 @@ from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
 import main
-from main import CAMERA_ROUTES, FALLBACK_CAMERA_TITLES, IouTracker, enters_region, fallback_cameras_from_catalog, proxy_target, rewrite_playlist
+from main import CAMERA_ROUTES, IouTracker, enters_region, fallback_cameras_from_catalog, proxy_target, rewrite_playlist
 
 
 def demo():
-    assert len(CAMERA_ROUTES) == 6
-    assert CAMERA_ROUTES["simpang-monjali-view-selatan"] == ("Utara", "Selatan")
+    assert len(CAMERA_ROUTES) == 18
     stream = "https://cctv.jogjaprov.go.id/cctv-proxy/atcs-kota/streams/cam.stream.m3u8"
     assert proxy_target(stream, "cam.stream0001.ts").endswith("/cam.stream0001.ts")
     playlist = "#EXTM3U\n#EXTINF:2,\ncam.stream0001.ts\n"
@@ -23,24 +22,34 @@ def demo():
         assert getattr(exc, "status_code", None) == 400
     else:
         raise AssertionError("path traversal must be rejected")
-    assert len(FALLBACK_CAMERA_TITLES) == len(CAMERA_ROUTES)
     fallback = fallback_cameras_from_catalog([
-        {"cctv_title": title, "cctv_id": str(i), "cctv_status": "0",
+        {"cctv_title": "Selatan Tugu", "cctv_id": "431", "cctv_status": "0", "cctv_link": "https://cctvjss.jogjakota.go.id/margo-utomo/Toko-Cat-Wahyu.stream/playlist.m3u8",
          "cctv_latitude": "-7.8", "cctv_longitude": "110.3"}
-        for i, title in enumerate(FALLBACK_CAMERA_TITLES.values())
     ])
-    assert len(fallback) == 6
-    assert all(camera["source"] == "jogjakota" and camera["lat"] == -7.8 for camera in fallback)
+    assert [c['slug'] for c in fallback] == list(CAMERA_ROUTES)
+    assert [c['name'] for c in fallback if c['available']] == ['Jalan Tugu']
+    assert fallback[1]['lat'] == -7.8 and fallback[1]['road_type'] == '4/2-T'
     tracker = IouTracker()
     detection = {"class_id": 3, "class_name": "Sepeda Motor", "confidence": 0.9, "bbox_xyxy": [10, 10, 30, 30]}
     track_id = tracker.update([detection])[0]["track_id"]
     assert tracker.update([{**detection, "bbox_xyxy": [11, 10, 31, 30]}])[0]["track_id"] == track_id
     assert tracker.update([{**detection, "class_id": 0}])[0]["track_id"] != track_id
-    region = {"x": 0.25, "y": 0.25, "width": 0.5, "height": 0.5}
+    region = main.rectangle_region(.25, .25, .5, .5)
     assert not enters_region(None, (0.5, 0.5), region)
     assert enters_region((0.1, 0.5), (0.3, 0.5), region)
     assert not enters_region((0.3, 0.5), (0.5, 0.5), region)
     assert not enters_region((0.1, 0.1), (0.2, 0.2), region)
+    concave = {'points': [{'x': x, 'y': y} for x, y in [(0, 0), (1, 0), (1, .25), (.25, .25), (.25, 1), (0, 1)]]}
+    main.validate_polygon(concave)
+    assert not main.inside_region((.5, .5), concave)
+    assert enters_region((.5, .5), (.25, .5), concave)
+    crossed = {'points': [region['points'][i] for i in (0, 2, 1, 3)]}
+    try:
+        main.validate_polygon(crossed)
+    except main.HTTPException as exc:
+        assert exc.status_code == 422
+    else:
+        raise AssertionError('crossed edges must be rejected')
     original_db = main.DB_PATH
     try:
         with tempfile.TemporaryDirectory() as directory:
@@ -54,12 +63,21 @@ def demo():
             frame = main.np.zeros((360, 640, 3), dtype=main.np.uint8)
             def detect_once(*_args):
                 worker.viewers = 0
-                return {"detections": [], "counts": {name: 0 for name in main.CLASS_NAMES}}
-            with patch("main.open_capture", return_value=Mock()), patch("main.read_frame", return_value=frame), patch("main.detect_frame", side_effect=detect_once):
+                # Default area on this frame is x=160..480, y=90..270.
+                return {"detections": [detection, {**detection, "bbox_xyxy": [200, 60, 240, 90]},
+                                      {**detection, "bbox_xyxy": [200, 220, 240, 300]}]}
+            cap = Mock()
+            cap.get.return_value = 25.0
+            with patch("main.open_capture", return_value=cap), patch("main.read_frame", return_value=frame), patch("main.detect_frame", side_effect=detect_once):
                 asyncio.run(worker.run())
             assert worker.frame_version == 1 and worker.status == "idle"
-            main.save_region("sample-cam", "jogjaprov", region)
+            assert worker.counts['Sepeda Motor'] == sum(worker.counts.values()) == 1
+            with main.database() as connection:
+                connection.execute('INSERT INTO camera_regions(slug,source,x,y,width,height) VALUES(?,?,?,?,?,?)',
+                                   ('sample-cam', 'jogjaprov', .25, .25, .5, .5))
             assert main.get_region("sample-cam", "jogjaprov") == region
+            main.save_region("sample-cam", "jogjaprov", concave)
+            assert main.get_region("sample-cam", "jogjaprov") == concave
             assert main.get_region("sample-cam", "jogjakota") == main.DEFAULT_REGION
             session = main.start_recording_row("sample-cam", "jogjaprov")
             assert main.save_crossing(session, 1, "Sepeda Motor", "atas_ke_bawah")
@@ -137,8 +155,8 @@ def demo():
                     "source": "jogjaprov",
                     "stream_url": "https://cctv.jogjaprov.go.id/cctv-proxy/sample.m3u8",
                 })), patch("main.capture_frame", return_value=thumbnail_frame) as capture:
-                    first = await main.camera_snapshot("simpang-monjali-view-selatan")
-                    second = await main.camera_snapshot("simpang-monjali-view-selatan")
+                    first = await main.camera_snapshot("jalan-tugu")
+                    second = await main.camera_snapshot("jalan-tugu")
                     assert first.media_type == "image/jpeg" and first.body.startswith(b"\xff\xd8")
                     assert second.body == first.body and capture.call_count == 1
             asyncio.run(thumbnail_checks())

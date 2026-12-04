@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import os
 import re
@@ -32,28 +33,40 @@ DB_PATH = Path(__file__).resolve().parent / "traffic.sqlite3"
 CLASS_NAMES = ["Bus", "Mobil Penumpang", "Pejalan Kaki", "Sepeda Motor", "Truck", "Unmotorized"]
 MOTOR_CLASSES = {"Bus", "Mobil Penumpang", "Sepeda Motor", "Truck"}
 IMAGE_SIZE = 640
-DEFAULT_REGION = {"x": 0.25, "y": 0.25, "width": 0.5, "height": 0.5}
+def rectangle_region(x, y, width, height):
+    return {"points": [{"x": px, "y": py} for px, py in (
+        (x, y), (x + width, y), (x + width, y + height), (x, y + height))]}
+
+
+DEFAULT_REGION = rectangle_region(0.25, 0.25, 0.5, 0.5)
 MONITORING_FRAME_FRESHNESS = 6.0
 logger = logging.getLogger("uvicorn.error")
 os.environ.setdefault(
     "OPENCV_FFMPEG_CAPTURE_OPTIONS",
     "user_agent;Mozilla/5.0 (compatible; ArusJogja/1.0)",
 )
+# Nama koridor, kelompok arah, tipe jalan, dan ID kamera pada katalog Pemkot.
 CAMERA_ROUTES = {
-    "simpang-monjali-view-selatan": ("Utara", "Selatan"),
-    "pos-polisi-janti-arah-barat": ("Timur", "Barat"),
-    "simpang-gamping-arah-timur": ("Barat", "Timur"),
-    "simpang-wojo": ("Selatan", "Utara"),
-    "simpang-dongkelan": ("Barat daya", "Timur laut"),
-    "simpang-giwangan": ("Tenggara", "Barat laut"),
+    "jalan-magelang": ("Jalan Magelang", "Utara", "4/2-T", "250"),
+    "jalan-tugu": ("Jalan Tugu", "Utara", "4/2-T", "431"),
+    "jalan-kaliurang": ("Jalan Kaliurang", "Utara", "2/2-TT", "228"),
+    "jalan-affandi": ("Jalan Affandi", "Utara", "4/2-T", "205"),
+    "jalan-adisucipto": ("Jalan Adisucipto", "Timur", "4/2-T", "227"),
+    "jalan-gedong-kuning": ("Jalan Gedong Kuning", "Timur", "2/2-TT", "237"),
+    "jalan-simpang-rejo-winangun": ("Jalan Simpang Rejo Winangun", "Timur", "2/2-TT", "232"),
+    "jalan-giwangan": ("Jalan Giwangan", "Selatan", "2/2-TT", "522"),
+    "jalan-wirosaban": ("Jalan Wirosaban", "Selatan", "2/2-TT", "467"),
+    "jalan-imogiri-barat": ("Jalan Imogiri Barat", "Selatan", "2/2-TT", "396"),
+    "jalan-parangtritis": ("Jalan Parangtritis", "Selatan", "2/2-TT", "157"),
+    "jalan-bantul": ("Jalan Bantul", "Barat", "4/2-T", "9"),
+    "jalan-bugisan": ("Jalan Bugisan", "Barat", "2/2-TT", "174"),
+    "jalan-wirobrajan": ("Jalan Wirobrajan", "Barat", "4/2-T", "25"),
+    "jalan-godean": ("Jalan Godean", "Barat", "4/2-T", "900"),
+    "jalan-juadi": ("Jalan Juadi", "Utara", "Tipe jalan belum diketahui", "443"),
+    "simpang-glagahsari": ("Simpang Glagahsari", "Timur", "Tipe jalan belum diketahui", "130"),
+    "simpang-gambiran-view-timur": ("Simpang Gambiran View Timur", "Timur", "Tipe jalan belum diketahui", "398"),
 }
-FALLBACK_CAMERA_TITLES = {
-    "simpang-monjali-view-selatan": "Simpang Mirota (PTZ)",
-    "pos-polisi-janti-arah-barat": "Simpang APMD (PTZ)",
-    "simpang-gamping-arah-timur": "Simpang Wirobrajan (PTZ)",
-    "simpang-wojo": "Simpang Jogokariyan V. Selatan",
-    "simpang-dongkelan": "Simpang Patangpuluhan (PTZ)",
-    "simpang-giwangan": "Simpang Tegalgendu V. Selatan",
+PROVINCIAL_POINTS = {
 }
 
 
@@ -155,6 +168,8 @@ def initialize_database():
                 UNIQUE (session_id, track_id)
             );
         """)
+        if 'points_json' not in {r['name'] for r in connection.execute('PRAGMA table_info(camera_regions)')}:
+            connection.execute('ALTER TABLE camera_regions ADD COLUMN points_json TEXT')
         columns = {row["name"] for row in connection.execute("PRAGMA table_info(recording_sessions)")}
         if "batch_id" not in columns:
             connection.execute("ALTER TABLE recording_sessions ADD COLUMN batch_id TEXT")
@@ -191,19 +206,24 @@ def initialize_database():
 def get_region(slug: str, source: str) -> dict:
     with database() as connection:
         row = connection.execute(
-            "SELECT x,y,width,height FROM camera_regions WHERE slug=? AND source=?",
+            "SELECT x,y,width,height,points_json FROM camera_regions WHERE slug=? AND source=?",
             (slug, source),
         ).fetchone()
-    return {key: float(row[key]) for key in ("x", "y", "width", "height")} if row else DEFAULT_REGION.copy()
+    if row is None:
+        return DEFAULT_REGION.copy()
+    if row['points_json'] is not None:
+        return {'points': json.loads(row['points_json'])}
+    return rectangle_region(row['x'], row['y'], row['width'], row['height'])
 
 
 def save_region(slug: str, source: str, region: dict):
+    xs, ys = zip(*((p['x'], p['y']) for p in region['points']))
     with database() as connection:
         connection.execute(
-            "INSERT INTO camera_regions(slug,source,x,y,width,height) VALUES(?,?,?,?,?,?) "
+            "INSERT INTO camera_regions(slug,source,x,y,width,height,points_json) VALUES(?,?,?,?,?,?,?) "
             "ON CONFLICT(slug,source) DO UPDATE SET x=excluded.x,y=excluded.y,"
-            "width=excluded.width,height=excluded.height",
-            (slug, source, region["x"], region["y"], region["width"], region["height"]),
+            "width=excluded.width,height=excluded.height,points_json=excluded.points_json",
+            (slug, source, min(xs), min(ys), max(xs)-min(xs), max(ys)-min(ys), json.dumps(region['points'])),
         )
 
 
@@ -533,29 +553,44 @@ async def health():
 
 @app.get("/api/cameras")
 async def cameras():
+    city, province = await asyncio.gather(fallback_cameras(), provincial_points())
+    selected = [province[c['slug']] if c['slug'] in province else c for c in city]
+    return {"cameras": selected, "source": "mixed" if province else "jogjakota"}
+
+
+async def provincial_points():
+    if not PROVINCIAL_POINTS:
+        return {}
+    cached = app.state.details.get('provincial_points')
+    if cached and cached[0] > monotonic():
+        return cached[1]
+    matched = {}
     try:
         data = await get_json(f"{API_URL}/location-pins", params={
-            "include": "categories",
-            "filter[has_coords]": "true",
-            "filter[has_slug]": "true",
-            "filter[event_active]": "true",
-            "filter[disabled]": "false",
-            "fields[location-pins]": "slug,name,alias_name,group_name,lat,lng,featured,connected,categories",
-            "fields[categories]": "name",
+            'filter[disabled]': 'false', 'filter[has_slug]': 'true',
+            'fields[location-pins]': 'slug,name,alias_name,stream_url,lat,lng,connected',
         })
+        by_slug = {item['attributes']['slug']: item for item in data.get('data', [])}
+        for slug, aliases in PROVINCIAL_POINTS.items():
+            for alias in aliases:
+                item = by_slug.get(alias)
+                if not item:
+                    continue
+                url = item['attributes'].get('stream_url') or ''
+                parsed = urlsplit(url)
+                if parsed.scheme != 'https' or parsed.netloc != 'cctv.jogjaprov.go.id' or not parsed.path.startswith(STREAM_ROOT):
+                    continue
+                camera = map_camera(item)
+                name, approach, road_type, _ = CAMERA_ROUTES[slug]
+                matched[slug] = {**camera, 'slug': slug, 'name': name, 'approach': approach,
+                    'road_type': road_type, 'camera_title': camera['name'], 'available': True,
+                    'entry_direction': f"{road_type} · {camera['name']}", 'stream_url': url,
+                    'fallback': False}
+                break
     except HTTPException:
-        return {"cameras": await fallback_cameras(), "source": "jogjakota"}
-    categories = {str(item["id"]): item.get("attributes", {}).get("name", "") for item in data.get("included", []) if item.get("type") == "categories"}
-    by_slug = {item.get("attributes", {}).get("slug"): item for item in data.get("data", [])}
-    selected = []
-    for slug, (approach, travel) in CAMERA_ROUTES.items():
-        item = by_slug.get(slug)
-        if not item:
-            continue
-        selected.append({**map_camera(item, categories), "approach": approach, "entry_direction": f"{travel} → pusat kota"})
-    if not selected:
-        return {"cameras": await fallback_cameras(), "source": "jogjakota"}
-    return {"cameras": selected, "source": "jogjaprov"}
+        pass
+    app.state.details['provincial_points'] = (monotonic() + (300 if matched else 60), matched)
+    return matched
 
 
 async def secondary_catalog() -> list[dict]:
@@ -574,11 +609,15 @@ async def secondary_catalog() -> list[dict]:
 
 
 def fallback_map_camera(slug: str, item: dict) -> dict:
-    approach, travel = CAMERA_ROUTES[slug]
+    name, approach, road_type, camera_id = CAMERA_ROUTES[slug]
+    title = item.get("cctv_title")
     return {
         "id": item.get("cctv_id"),
         "slug": slug,
-        "name": item.get("cctv_title") or "Kamera CCTV Jogjakota",
+        "name": name,
+        "road_type": road_type,
+        "camera_title": title,
+        "available": bool(item.get("cctv_link")),
         "group": "ATCS Kota Yogyakarta",
         "connected": item.get("cctv_status") == "0",
         "featured": False,
@@ -586,17 +625,16 @@ def fallback_map_camera(slug: str, item: dict) -> dict:
         "lng": float(item["cctv_longitude"]) if item.get("cctv_longitude") else None,
         "categories": ["ATCS"],
         "approach": approach,
-        "entry_direction": f"{travel} → pusat kota",
+        "entry_direction": f"{road_type} · {title or ('Kamera tidak ada di katalog' if camera_id else 'Belum ada titik CCTV terverifikasi')}",
         "source": "jogjakota",
     }
 
 
 def fallback_cameras_from_catalog(items: list[dict]) -> list[dict]:
-    by_title = {item.get("cctv_title"): item for item in items}
+    by_id = {str(item['cctv_id']): item for item in items}
     return [
-        fallback_map_camera(slug, by_title[FALLBACK_CAMERA_TITLES[slug]])
-        for slug in CAMERA_ROUTES
-        if FALLBACK_CAMERA_TITLES[slug] in by_title
+        fallback_map_camera(slug, by_id.get(camera_id, {}))
+        for slug, (_, _, _, camera_id) in CAMERA_ROUTES.items()
     ]
 
 
@@ -605,16 +643,16 @@ async def fallback_cameras() -> list[dict]:
 
 
 async def fallback_camera_detail(slug: str) -> dict:
-    title = FALLBACK_CAMERA_TITLES.get(slug)
-    if not title:
-        raise HTTPException(404, "Kamera cadangan tidak tersedia")
+    if slug not in CAMERA_ROUTES or not (camera_id := CAMERA_ROUTES[slug][3]):
+        raise HTTPException(404, "Titik CCTV belum tersedia untuk koridor ini")
     items = await secondary_catalog()
-    item = next((entry for entry in items if entry.get("cctv_title") == title), None)
+    item = next((entry for entry in items if str(entry.get("cctv_id")) == camera_id), None)
     if not item:
         raise HTTPException(404, "Kamera pengganti tidak ditemukan di katalog Jogjakota")
     stream_url = item.get("cctv_link", "")
     parsed = urlsplit(stream_url)
-    if parsed.scheme != "https" or parsed.hostname != SECONDARY_STREAM_HOST or not parsed.path.startswith("/atcs/"):
+    stream_root = {"431": "/margo-utomo/", "443": "/kotabaru/"}.get(camera_id, "/atcs/")
+    if parsed.scheme != "https" or parsed.hostname != SECONDARY_STREAM_HOST or not parsed.path.startswith(stream_root):
         raise HTTPException(502, "URL stream kamera cadangan tidak valid")
     return {
         **fallback_map_camera(slug, item),
@@ -625,36 +663,13 @@ async def fallback_camera_detail(slug: str) -> dict:
 
 
 async def camera_detail(slug: str, source: Optional[Literal["jogjaprov", "jogjakota"]] = None) -> dict:
-    cached = app.state.details.get(slug)
-    if cached and cached[0] > monotonic() and not (source == "jogjakota" and cached[1]["source"] != "jogjakota"):
-        return cached[1]
-    if source == "jogjakota":
-        detail = await fallback_camera_detail(slug)
-        app.state.details[slug] = (monotonic() + 300, detail)
-        return detail
-    try:
-        data = await get_json(f"{API_URL}/location-pins", params={
-            "include": "area,categories",
-            "filter[slug]": slug,
-            "fields[location-pins]": "name,alias_name,description,group_name,stream_url,lat,lng,categories,connected",
-        })
-        items = data.get("data", [])
-        if not items:
-            raise HTTPException(404, "Kamera tidak ditemukan")
-        item = items[0]
-        attrs = item.get("attributes", {})
-        stream_url = attrs.get("stream_url", "")
-        parsed = urlsplit(stream_url)
-        if parsed.scheme != "https" or parsed.hostname != "cctv.jogjaprov.go.id" or not parsed.path.startswith(STREAM_ROOT):
-            raise HTTPException(502, "URL stream kamera tidak valid")
-        detail = {**map_camera(item), "description": attrs.get("description"), "stream_url": stream_url, "fallback": False}
-    except HTTPException as primary_error:
-        try:
-            detail = await fallback_camera_detail(slug)
-        except HTTPException:
-            raise primary_error
-    app.state.details[slug] = (monotonic() + 300, detail)
-    return detail
+    if slug in PROVINCIAL_POINTS and source != "jogjakota":
+        point = (await provincial_points()).get(slug)
+        if point:
+            return point
+    if source == "jogjaprov":
+        raise HTTPException(404, "Sumber tidak terdaftar untuk koridor ini")
+    return await fallback_camera_detail(slug)
 
 
 @app.get("/api/cameras/{slug}")
@@ -721,6 +736,15 @@ def read_frame(cap):
     return frame
 
 
+def read_sample(cap, frame_step):
+    # HLS can deliver a whole segment at once. Skip by source frame count,
+    # not by how many frames the decoder can drain before a wall-clock deadline.
+    for _ in range(frame_step - 1):
+        if not cap.grab():
+            raise HTTPException(502, "Frame kamera tidak tersedia")
+    return read_frame(cap)
+
+
 def detect_frame(frame, confidence: float, captured_at: str):
     height, width = frame.shape[:2]
     scale = min(IMAGE_SIZE / width, IMAGE_SIZE / height)
@@ -731,7 +755,8 @@ def detect_frame(frame, confidence: float, captured_at: str):
     left, top = round(pad_x - 0.1), round(pad_y - 0.1)
     right, bottom = IMAGE_SIZE - resized_width - left, IMAGE_SIZE - resized_height - top
     image = cv2.copyMakeBorder(resized, top, bottom, left, right, cv2.BORDER_CONSTANT, value=(114, 114, 114))
-    tensor = np.ascontiguousarray(image[:, :, ::-1].transpose(2, 0, 1)[None], dtype=np.float32) / 255.0
+    tensor = np.ascontiguousarray(image[:, :, ::-1].transpose(2, 0, 1)[None], dtype=np.float32)
+    tensor /= 255.0
 
     with app.state.inference_lock:
         started = monotonic()
@@ -740,10 +765,9 @@ def detect_frame(frame, confidence: float, captured_at: str):
 
     boxes = output[:, :4]
     scores = output[:, 4:]
-    class_ids = scores.argmax(axis=1)
     confidences = scores.max(axis=1)
     keep = confidences >= confidence
-    boxes, class_ids, confidences = boxes[keep], class_ids[keep], confidences[keep]
+    boxes, class_ids, confidences = boxes[keep], scores[keep].argmax(axis=1), confidences[keep]
     counts = {name: 0 for name in CLASS_NAMES}
     detections = []
     for class_id in np.unique(class_ids):
@@ -867,8 +891,8 @@ def draw_tracking(frame, detections):
 
 
 def inside_region(point: tuple[float, float], region: dict) -> bool:
-    x, y = point
-    return region["x"] <= x <= region["x"] + region["width"] and region["y"] <= y <= region["y"] + region["height"]
+    contour = np.array([(p['x'], p['y']) for p in region['points']], dtype=np.float32)
+    return cv2.pointPolygonTest(contour, point, False) >= 0
 
 
 def enters_region(previous: Optional[tuple[float, float]], current: tuple[float, float], region: dict) -> bool:
@@ -939,12 +963,11 @@ class CameraWorker:
                     self.tracker = IouTracker(next_id=self.tracker.next_id)
                     self.centers.clear()
                     self.region = get_region(self.slug, self.source)
-                    next_inference = 0.0
+                    source_fps = cap.get(cv2.CAP_PROP_FPS)
+                    source_fps = source_fps if 0 < source_fps <= 120 else 0
+                    fractional_step = 0.0
                     while self.active:
-                        if monotonic() < next_inference:
-                            frame = await run_in_threadpool(read_frame, cap)
-                            continue
-
+                        preview = self.viewers > 0
                         infer_started = monotonic()
                         result = await run_in_threadpool(
                             detect_frame, frame, 0.25, datetime.now(timezone.utc).isoformat()
@@ -956,32 +979,45 @@ class CameraWorker:
                             self.batch_ready = True
                         tracked = self.tracker.update(result["detections"])
                         height, width = frame.shape[:2]
+                        visible_counts = dict.fromkeys(CLASS_NAMES, 0)
                         for detection in tracked:
                             track_id = detection["track_id"]
                             x = ((detection["bbox_xyxy"][0] + detection["bbox_xyxy"][2]) / 2) / width
                             y = detection["bbox_xyxy"][3] / height
                             point = (x, y)
                             previous = self.centers.get(track_id)
-                            if enters_region(previous, point, self.region) and self.recording_id and track_id not in self.counted_track_ids and batch_is_counting(self.recording_id):
+                            self.centers[track_id] = point
+                            if not inside_region(point, self.region):
+                                continue
+                            visible_counts[detection["class_name"]] += 1
+                            if self.recording_id and track_id not in self.counted_track_ids and previous is not None and not inside_region(previous, self.region) and batch_is_counting(self.recording_id):
                                 direction = entry_direction(previous, point)
                                 save_crossing(
                                     self.recording_id, track_id, detection["class_name"], direction
                                 )
                                 self.counted_track_ids.add(track_id)
-                            self.centers[track_id] = point
 
-                        self.counts = result["counts"]
-                        annotated = await run_in_threadpool(draw_tracking, frame.copy(), tracked)
-                        ok, jpeg = await run_in_threadpool(
-                            cv2.imencode, ".jpg", annotated, [cv2.IMWRITE_JPEG_QUALITY, 80]
-                        )
-                        if not ok:
-                            raise HTTPException(502, "Frame tracking tidak dapat dikodekan")
-                        self.latest_jpeg = jpeg.tobytes()
+                        self.counts = visible_counts
                         self.frame_size = {"width": width, "height": height}
-                        self.frame_version += 1
-                        next_inference = infer_started + 0.2
-                        frame = await run_in_threadpool(read_frame, cap)
+                        if preview:
+                            annotated = await run_in_threadpool(draw_tracking, frame, tracked)
+                            ok, jpeg = await run_in_threadpool(
+                                cv2.imencode, ".jpg", annotated, [cv2.IMWRITE_JPEG_QUALITY, 80]
+                            )
+                            if not ok:
+                                raise HTTPException(502, "Frame tracking tidak dapat dikodekan")
+                            self.latest_jpeg = jpeg.tobytes()
+                            self.frame_version += 1
+                        if not self.active:
+                            break
+                        interval = max(0.1 if preview else 0.2, monotonic() - infer_started)
+                        step = 1
+                        if source_fps:
+                            budget = fractional_step + min(interval, 1.0) * source_fps
+                            step = max(1, int(budget))
+                            fractional_step = budget - int(budget)
+                        frame = await run_in_threadpool(read_sample, cap, step)
+                        await asyncio.sleep(max(0, infer_started + interval - monotonic()))
                 except asyncio.CancelledError:
                     raise
                 except HTTPException as exc:
@@ -1072,11 +1108,40 @@ async def release_worker(worker: CameraWorker):
         worker.viewers = max(0, worker.viewers - 1)
 
 
-class RegionConfig(BaseModel):
+class RegionPoint(BaseModel):
     x: float = Field(ge=0, le=1)
     y: float = Field(ge=0, le=1)
+
+
+class RectangleConfig(RegionPoint):
     width: float = Field(ge=0.03, le=1)
     height: float = Field(ge=0.03, le=1)
+
+
+class RegionConfig(BaseModel):
+    points: list[RegionPoint] = Field(min_length=3, max_length=64)
+
+
+def validate_polygon(region):
+    coords = [(p['x'], p['y']) for p in region['points']]
+    if len(set(coords)) != len(coords):
+        raise HTTPException(422, 'Setiap titik area harus berbeda.')
+    edges = list(zip(coords, coords[1:] + coords[:1]))
+
+    def cross(a, b, p):
+        return (b[0]-a[0])*(p[1]-a[1]) - (b[1]-a[1])*(p[0]-a[0])
+
+    for i, (a, b) in enumerate(edges):
+        for j in range(i+2, len(edges)):
+            if i == 0 and j == len(edges)-1:
+                continue
+            c, d = edges[j]
+            if any(max(min(a[k], b[k]), min(c[k], d[k])) > min(max(a[k], b[k]), max(c[k], d[k])) for k in (0, 1)):
+                continue
+            if cross(a,b,c)*cross(a,b,d) <= 0 and cross(c,d,a)*cross(c,d,b) <= 0:
+                raise HTTPException(422, 'Garis area tidak boleh saling bersilangan.')
+    if abs(sum(a[0]*b[1] - a[1]*b[0] for a, b in edges)) < 1e-6:
+        raise HTTPException(422, 'Area terlalu kecil atau titik-titiknya segaris.')
 
 
 @app.get("/api/cameras/{slug}/tracking.mjpeg")
@@ -1129,14 +1194,18 @@ async def camera_stats(slug: str, source: Optional[Literal["jogjaprov", "jogjako
 @app.put("/api/cameras/{slug}/region")
 async def update_count_region(
     slug: str,
-    config: RegionConfig,
+    config: RegionConfig | RectangleConfig,
     source: Optional[Literal["jogjaprov", "jogjakota"]] = None,
 ):
     if slug not in CAMERA_ROUTES:
         raise HTTPException(404, "Kamera tidak ditemukan")
-    if config.x + config.width > 1 or config.y + config.height > 1:
-        raise HTTPException(422, "Area hitung harus berada di dalam frame")
-    region = config.model_dump()
+    if isinstance(config, RectangleConfig):
+        if config.x + config.width > 1 or config.y + config.height > 1:
+            raise HTTPException(422, "Area hitung harus berada di dalam frame")
+        region = rectangle_region(**config.model_dump())
+    else:
+        region = config.model_dump()
+    validate_polygon(region)
     worker = app.state.workers.get(slug)
     if worker and source and source != worker.source:
         raise HTTPException(409, "Sumber kamera berubah saat area sedang diatur")
@@ -1226,17 +1295,20 @@ async def start_monitoring():
     async with app.state.monitoring_lock:
         if monitoring_snapshot()["active"]:
             raise HTTPException(409, "Sesi pemantauan seluruh kamera sudah berjalan")
-        details = await asyncio.gather(*(camera_detail(slug) for slug in CAMERA_ROUTES))
+        slugs = [c['slug'] for c in (await cameras())['cameras'] if c['available']]
+        if not slugs:
+            raise HTTPException(503, "Belum ada CCTV koridor yang tersedia")
+        details = await asyncio.gather(*(camera_detail(slug) for slug in slugs))
         batch_id = str(uuid4())
         create_monitoring_batch(batch_id)
         sessions = {
             slug: start_recording_row(slug, detail["source"], batch_id, status="preparing")
-            for slug, detail in zip(CAMERA_ROUTES, details)
+            for slug, detail in zip(slugs, details)
         }
         try:
             workers = await asyncio.gather(*(
                 get_worker(slug, detail, recording_id=sessions[slug])
-                for slug, detail in zip(CAMERA_ROUTES, details)
+                for slug, detail in zip(slugs, details)
             ))
         except Exception:
             stop_monitoring_batch(batch_id, "interrupted")
@@ -1245,7 +1317,7 @@ async def start_monitoring():
                 if worker and worker.recording_id == recording_id:
                     worker.recording_id = None
             raise
-        for slug, detail, worker in zip(CAMERA_ROUTES, details, workers):
+        for slug, detail, worker in zip(slugs, details, workers):
             update_recording_source(sessions[slug], worker.source)
         app.state.monitoring_watchdogs[batch_id] = asyncio.create_task(watch_monitoring_batch(batch_id))
         return monitoring_snapshot(batch_id)
