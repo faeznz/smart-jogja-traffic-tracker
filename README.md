@@ -29,6 +29,21 @@ Kamera mewakili simpang pada koridor; arah pandang kamera, terutama PTZ, bisa be
 
 ## Instalasi
 
+### Image rilis (Docker)
+
+Setelah workflow dan Dockerfile ada pada commit rilis, kirim tag untuk membangun dan menerbitkan image ke GitHub Container Registry. Push branch biasa tidak menjalankan workflow.
+
+```bash
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+Setelah job **Publish Arus Jogja image** berhasil, jalankan image dengan tag yang sama. Volume `/data` menyimpan riwayat dan area hitung saat container diganti.
+
+```bash
+docker run -d --name arus-jogja -p 8000:8000 -v arus-data:/data ghcr.io/faeznz/smart-jogja-traffic-tracker:v1.0.0
+```
+
 ### 1. Siapkan kebutuhan
 
 - Git untuk mengunduh project.
