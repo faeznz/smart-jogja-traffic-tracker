@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -22,6 +23,8 @@ from pydantic import BaseModel, Field
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
+
+from backend.traffic_analysis import DIRECTIONS, DJ_LIMIT, Calibration, Road, TrafficConfig, camera_coordinates, nearby_alternative, road_metrics
 
 BASE_URL = "https://cctv.jogjaprov.go.id"
 API_URL = f"{BASE_URL}/api/v1"
@@ -72,6 +75,7 @@ PROVINCIAL_POINTS = {
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    new_tracker()
     app.state.client = httpx.AsyncClient(
         timeout=httpx.Timeout(8, connect=3, read=8, write=5, pool=3),
         follow_redirects=False,
@@ -152,6 +156,10 @@ def initialize_database():
                 stopped_at TEXT,
                 status TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS traffic_settings (
+                id INTEGER PRIMARY KEY CHECK(id=1),
+                config TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS monitoring_pauses (
                 id INTEGER PRIMARY KEY,
                 batch_id TEXT NOT NULL REFERENCES monitoring_batches(batch_id),
@@ -173,6 +181,25 @@ def initialize_database():
         columns = {row["name"] for row in connection.execute("PRAGMA table_info(recording_sessions)")}
         if "batch_id" not in columns:
             connection.execute("ALTER TABLE recording_sessions ADD COLUMN batch_id TEXT")
+        if 'analysis_roi' not in columns:
+            connection.execute('ALTER TABLE recording_sessions ADD COLUMN analysis_roi TEXT')
+        if 'count_direction' not in columns:
+            connection.execute('ALTER TABLE recording_sessions ADD COLUMN count_direction TEXT')
+        if 'count_method' not in {row['name'] for row in connection.execute('PRAGMA table_info(monitoring_batches)')}:
+            connection.execute("ALTER TABLE monitoring_batches ADD COLUMN count_method TEXT NOT NULL DEFAULT 'area'")
+        if 'analysis_config' not in {row['name'] for row in connection.execute('PRAGMA table_info(monitoring_batches)')}:
+            connection.execute('ALTER TABLE monitoring_batches ADD COLUMN analysis_config TEXT')
+        if 'camera_locations' not in {row['name'] for row in connection.execute('PRAGMA table_info(monitoring_batches)')}:
+            connection.execute('ALTER TABLE monitoring_batches ADD COLUMN camera_locations TEXT')
+        if not connection.execute('SELECT 1 FROM traffic_settings WHERE id=1').fetchone():
+            path = os.environ.get('TRAFFIC_ANALYSIS_CONFIG')
+            config = TrafficConfig.model_validate_json(Path(path).read_text(encoding='utf-8')) if path else TrafficConfig()
+            for slug, road in config.roads.items():
+                if slug not in CAMERA_ROUTES:
+                    raise ValueError(f'Koridor konfigurasi analisis tidak dikenal: {slug}')
+                if road.roi:
+                    validate_polygon({'points': road.model_dump()['roi']})
+            connection.execute('INSERT INTO traffic_settings(id,config) VALUES(1,?)', (config.model_dump_json(),))
         connection.execute(
             "INSERT OR IGNORE INTO monitoring_batches(batch_id,requested_at,started_at,stopped_at,status) "
             "SELECT batch_id,MIN(started_at),MIN(started_at),MAX(stopped_at), "
@@ -203,22 +230,30 @@ def initialize_database():
         )
 
 
-def get_region(slug: str, source: str) -> dict:
-    with database() as connection:
-        row = connection.execute(
-            "SELECT x,y,width,height,points_json FROM camera_regions WHERE slug=? AND source=?",
-            (slug, source),
-        ).fetchone()
-    if row is None:
-        return DEFAULT_REGION.copy()
+def saved_region(connection, slug: str, source: str) -> Optional[dict]:
+    row = connection.execute(
+        'SELECT x,y,width,height,points_json FROM camera_regions WHERE slug=? AND source=?', (slug, source)
+    ).fetchone()
+    if not row:
+        return None
     if row['points_json'] is not None:
         return {'points': json.loads(row['points_json'])}
     return rectangle_region(row['x'], row['y'], row['width'], row['height'])
 
 
+def get_region(slug: str, source: str) -> dict:
+    with database() as connection:
+        return saved_region(connection, slug, source) or DEFAULT_REGION.copy()
+
+
+def load_traffic_config(connection) -> TrafficConfig:
+    return TrafficConfig.model_validate_json(connection.execute('SELECT config FROM traffic_settings WHERE id=1').fetchone()['config'])
+
+
 def save_region(slug: str, source: str, region: dict):
     xs, ys = zip(*((p['x'], p['y']) for p in region['points']))
     with database() as connection:
+        connection.execute('BEGIN IMMEDIATE')
         connection.execute(
             "INSERT INTO camera_regions(slug,source,x,y,width,height,points_json) VALUES(?,?,?,?,?,?,?) "
             "ON CONFLICT(slug,source) DO UPDATE SET x=excluded.x,y=excluded.y,"
@@ -227,20 +262,21 @@ def save_region(slug: str, source: str, region: dict):
         )
 
 
-def start_recording_row(slug: str, source: str, batch_id: Optional[str] = None, status: str = "recording") -> int:
+def start_recording_row(slug: str, source: str, batch_id: Optional[str] = None, status: str = "recording", direction: Optional[str] = None, region: Optional[dict] = None) -> int:
     with database() as connection:
+        connection.execute('BEGIN IMMEDIATE')
         cursor = connection.execute(
-            "INSERT INTO recording_sessions(slug,source,started_at,status,batch_id) VALUES(?,?,?,?,?)",
-            (slug, source, datetime.now(timezone.utc).isoformat(), status, batch_id),
+            "INSERT INTO recording_sessions(slug,source,started_at,status,batch_id,count_direction,analysis_roi) VALUES(?,?,?,?,?,?,?)",
+            (slug, source, datetime.now(timezone.utc).isoformat(), status, batch_id, direction, json.dumps(region['points']) if region else None),
         )
         return cursor.lastrowid
 
 
-def create_monitoring_batch(batch_id: str):
+def create_monitoring_batch(batch_id: str, config: Optional[TrafficConfig] = None, locations: Optional[dict] = None):
     with database() as connection:
         connection.execute(
-            "INSERT INTO monitoring_batches(batch_id,requested_at,status) VALUES(?,?,'preparing')",
-            (batch_id, datetime.now(timezone.utc).isoformat()),
+            "INSERT INTO monitoring_batches(batch_id,requested_at,status,analysis_config,count_method,camera_locations) VALUES(?,?,'preparing',?,'area_direction',?)",
+            (batch_id, datetime.now(timezone.utc).isoformat(), (config or load_traffic_config(connection)).model_dump_json(), json.dumps(locations or {})),
         )
 
 
@@ -373,7 +409,7 @@ def stop_recording_row(recording_id: int, status: str = "stopped"):
 
 def update_recording_source(recording_id: int, source: str):
     with database() as connection:
-        connection.execute("UPDATE recording_sessions SET source=? WHERE id=?", (source, recording_id))
+        connection.execute('UPDATE recording_sessions SET source=?,analysis_roi=NULL,count_direction=NULL WHERE id=? AND source<>?', (source, recording_id, source))
 
 
 def save_crossing(recording_id: int, track_id: int, class_name: str, direction: str) -> bool:
@@ -438,6 +474,7 @@ def monitoring_snapshot(batch_id: Optional[str] = None):
         active_seconds = max(0, int((datetime.fromisoformat(end_time) - datetime.fromisoformat(batch["started_at"])).total_seconds()) - paused_seconds)
     cameras = []
     workers = getattr(app.state, "workers", {})
+    locations = json.loads(batch['camera_locations']) if batch['camera_locations'] else {}
     for session in sessions:
         counts = {name: 0 for name in CLASS_NAMES}
         counts.update(counts_by_session.get(session["id"], {}))
@@ -445,6 +482,8 @@ def monitoring_snapshot(batch_id: Optional[str] = None):
         cameras.append({
             "slug": session["slug"],
             "source": session["source"],
+            "location": locations.get(session['slug']),
+            "count_direction": session['count_direction'],
             "status": worker.status if worker and worker.recording_id == session["id"] else session["status"],
             "counting_status": session["status"],
             "error": worker.error if worker and worker.recording_id == session["id"] else None,
@@ -462,6 +501,7 @@ def monitoring_snapshot(batch_id: Optional[str] = None):
         "paused_since": open_pause["paused_at"] if open_pause else None,
         "paused_seconds": paused_seconds,
         "active_seconds": active_seconds,
+        "count_method": batch['count_method'],
         "cameras": cameras,
     }
 
@@ -481,7 +521,7 @@ def monitoring_history(limit: int = 30, offset: int = 0):
                 counts[name] += count
         history.append({
             key: snapshot[key]
-            for key in ("batch_id", "requested_at", "started_at", "stopped_at", "status", "active", "paused_since", "paused_seconds", "active_seconds")
+            for key in ("batch_id", "requested_at", "started_at", "stopped_at", "status", "active", "paused_since", "paused_seconds", "active_seconds", "count_method")
         } | {
             "camera_count": len(snapshot["cameras"]),
             "crossed_counts": counts,
@@ -827,7 +867,6 @@ async def detections(
 
 
 class IouTracker:
-    # ponytail: greedy IoU association handles one local stream; ByteTrack is the upgrade if occlusion/re-identification matters.
     def __init__(self, max_age: int = 8, threshold: float = 0.3, next_id: int = 1):
         self.max_age = max_age
         self.threshold = threshold
@@ -879,12 +918,59 @@ class IouTracker:
         return tracked
 
 
-def draw_tracking(frame, detections):
+class ByteTracker:
+    def __init__(self, next_id):
+        try:
+            import supervision as sv
+        except ImportError as exc:
+            raise RuntimeError('Pasang supervision==0.25.1 untuk memakai ByteTrack.') from exc
+        self.sv = sv
+        self.tracker = sv.ByteTrack(frame_rate=5, lost_track_buffer=48)
+        self.next_id = next_id
+        self.ids = {}
+
+    def update(self, detections):
+        tracked = self.tracker.update_with_detections(self.sv.Detections(
+            xyxy=np.asarray([d['bbox_xyxy'] for d in detections], dtype=np.float32).reshape(-1, 4),
+            confidence=np.asarray([d['confidence'] for d in detections], dtype=np.float32),
+            data={'index': np.arange(len(detections))},
+        ))
+        if not len(tracked):
+            return []
+        result = []
+        for index, track in zip(tracked.data['index'], tracked.tracker_id):
+            if track not in self.ids:
+                self.ids[track] = self.next_id
+                self.next_id += 1
+            result.append({**detections[index], 'track_id': self.ids[track]})
+        return result
+
+
+def new_tracker(next_id=1):
+    method = os.environ.get('TRAFFIC_TRACKER', 'iou')
+    if method == 'bytetrack':
+        return ByteTracker(next_id)
+    if method == 'iou':
+        return IouTracker(next_id=next_id)
+    raise ValueError('TRAFFIC_TRACKER harus bernilai iou atau bytetrack.')
+
+
+def draw_tracking(frame, detections, tracked, matching):
+    def box_key(detection):
+        return detection['class_id'], tuple(detection['bbox_xyxy'])
+
+    track_ids = {box_key(detection): detection['track_id'] for detection in tracked}
+    matching_ids = {detection['track_id'] for detection in matching}
     for detection in detections:
         x1, y1, x2, y2 = map(int, detection["bbox_xyxy"])
-        track_id = detection["track_id"]
-        color = ((track_id * 67) % 255, (track_id * 131) % 255, (track_id * 197) % 255)
-        label = f"{detection['class_name']} #{track_id} {detection['confidence']:.2f}"
+        track_id = track_ids.get(box_key(detection))
+        searah = track_id in matching_ids
+        color = (85, 235, 135) if searah else (200, 200, 200)
+        label = f"{detection['class_name']} {detection['confidence']:.2f}"
+        if track_id is not None:
+            label += f' #{track_id}'
+        if searah:
+            label += ' | searah'
         cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
         cv2.putText(frame, label, (x1, max(18, y1 - 7)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
     return frame
@@ -899,11 +985,32 @@ def enters_region(previous: Optional[tuple[float, float]], current: tuple[float,
     return previous is not None and not inside_region(previous, region) and inside_region(current, region)
 
 
-def entry_direction(previous: tuple[float, float], current: tuple[float, float]) -> str:
-    dx, dy = current[0] - previous[0], current[1] - previous[1]
-    if abs(dx) > abs(dy):
-        return "kiri_ke_kanan" if dx > 0 else "kanan_ke_kiri"
-    return "atas_ke_bawah" if dy > 0 else "bawah_ke_atas"
+def consistent_direction(points, aspect_ratio=1.0):
+    if len(points) < 4:
+        return None
+    first, last = points[0], points[-1]
+    dx, dy = last[0] - first[0], last[1] - first[1]
+    if max(abs(dx), abs(dy)) < .025:
+        return None
+    # Correct the angle for rectangular video frames before projecting movement.
+    dx *= aspect_ratio
+    length = math.hypot(dx, dy)
+    ux, uy = dx / length, dy / length
+
+    def delta(a, b):
+        return (b[0] - a[0]) * aspect_ratio, b[1] - a[1]
+
+    steps = [x * ux + y * uy for x, y in (delta(a, b) for a, b in zip(points, points[1:]))]
+    forward = sum(step for step in steps if step > 0)
+    if sum(step >= .001 for step in steps) < 3 or forward < 3 * -sum(step for step in steps if step < 0):
+        return None
+    # A turn or a single jump should not determine the entire track's direction.
+    mid = len(points) // 2
+    for x, y in (delta(first, points[mid]), delta(points[mid], last)):
+        if x * ux + y * uy < .82 * math.hypot(x, y):
+            return None
+    sector = math.floor(math.atan2(dy, dx) / (math.pi / 2) + .5) % 4
+    return DIRECTIONS[sector]
 
 
 class CameraWorker:
@@ -917,8 +1024,12 @@ class CameraWorker:
         self.status = "starting"
         self.error = None
         self.counts = {name: 0 for name in CLASS_NAMES}
-        self.region = get_region(slug, self.source)
-        self.tracker = IouTracker()
+        self.count_direction = None
+        self.preview_direction = self.configured_direction()
+        self.preview_region = self.configured_region()
+        self.recording_region = None
+        self.visible_direction = None
+        self.tracker = new_tracker()
         self.centers = {}
         self.counted_track_ids = set()
         self.latest_jpeg = None
@@ -930,6 +1041,46 @@ class CameraWorker:
     @property
     def active(self):
         return self.viewers > 0 or self.recording_id is not None
+
+    def configured_direction(self):
+        if self.slug in CAMERA_ROUTES:
+            with database() as connection:
+                road = load_traffic_config(connection).roads.get(self.slug)
+            if road and road.source == self.source and road.direction in DIRECTIONS:
+                return road.direction
+        return None
+
+    def configured_region(self):
+        with database() as connection:
+            return saved_region(connection, self.slug, self.source)
+
+    def update_tracks(self, tracked, width, height):
+        direction = self.count_direction if self.recording_id else self.preview_direction
+        region = self.recording_region if self.recording_id else self.preview_region
+        counting = self.recording_id and direction and batch_is_counting(self.recording_id)
+        self.visible_direction = direction
+        self.counts = dict.fromkeys(CLASS_NAMES, 0)
+        next_centers, matching = {}, []
+        for detection in tracked:
+            name, track_id = detection['class_name'], detection['track_id']
+            if name not in MOTOR_CLASSES:
+                continue
+            left, _, right, bottom = detection['bbox_xyxy']
+            point = ((left + right) / (2 * width), bottom / height)
+            if not region or not inside_region(point, region):
+                continue
+            # Use a longer window at preview FPS so slower tracks can still cross the movement threshold.
+            points = (*self.centers.get(track_id, ())[-11:], point)
+            next_centers[track_id] = points
+            if not direction or consistent_direction(points, width / height) != direction:
+                continue
+            self.counts[name] += 1
+            matching.append(detection)
+            if counting and track_id not in self.counted_track_ids:
+                save_crossing(self.recording_id, track_id, name, direction)
+                self.counted_track_ids.add(track_id)
+        self.centers = next_centers
+        return matching
 
     def change_source(self, detail: dict):
         if detail["source"] == self.source:
@@ -945,8 +1096,12 @@ class CameraWorker:
                 self.recording_id = None
         self.detail = detail
         self.source = detail["source"]
-        self.region = get_region(self.slug, self.source)
-        self.tracker = IouTracker(next_id=self.tracker.next_id)
+        self.count_direction = None
+        self.preview_direction = self.configured_direction()
+        self.preview_region = self.configured_region()
+        self.recording_region = None
+        self.visible_direction = None
+        self.tracker = new_tracker(self.tracker.next_id)
         self.centers.clear()
         self.last_frame_at = None
 
@@ -960,9 +1115,8 @@ class CameraWorker:
                     cap = await run_in_threadpool(open_capture, self.detail["stream_url"])
                     frame = await run_in_threadpool(read_frame, cap)
                     connected_since = monotonic()
-                    self.tracker = IouTracker(next_id=self.tracker.next_id)
+                    self.tracker = new_tracker(self.tracker.next_id)
                     self.centers.clear()
-                    self.region = get_region(self.slug, self.source)
                     source_fps = cap.get(cv2.CAP_PROP_FPS)
                     source_fps = source_fps if 0 < source_fps <= 120 else 0
                     fractional_step = 0.0
@@ -970,7 +1124,8 @@ class CameraWorker:
                         preview = self.viewers > 0
                         infer_started = monotonic()
                         result = await run_in_threadpool(
-                            detect_frame, frame, 0.25, datetime.now(timezone.utc).isoformat()
+                            detect_frame, frame, 0.1 if isinstance(self.tracker, ByteTracker) else 0.25,
+                            datetime.now(timezone.utc).isoformat()
                         )
                         self.last_frame_at = monotonic()
                         self.status, self.error = "live", None
@@ -979,28 +1134,13 @@ class CameraWorker:
                             self.batch_ready = True
                         tracked = self.tracker.update(result["detections"])
                         height, width = frame.shape[:2]
-                        visible_counts = dict.fromkeys(CLASS_NAMES, 0)
-                        for detection in tracked:
-                            track_id = detection["track_id"]
-                            x = ((detection["bbox_xyxy"][0] + detection["bbox_xyxy"][2]) / 2) / width
-                            y = detection["bbox_xyxy"][3] / height
-                            point = (x, y)
-                            previous = self.centers.get(track_id)
-                            self.centers[track_id] = point
-                            if not inside_region(point, self.region):
-                                continue
-                            visible_counts[detection["class_name"]] += 1
-                            if self.recording_id and track_id not in self.counted_track_ids and previous is not None and not inside_region(previous, self.region) and batch_is_counting(self.recording_id):
-                                direction = entry_direction(previous, point)
-                                save_crossing(
-                                    self.recording_id, track_id, detection["class_name"], direction
-                                )
-                                self.counted_track_ids.add(track_id)
-
-                        self.counts = visible_counts
+                        matching = self.update_tracks(tracked, width, height)
                         self.frame_size = {"width": width, "height": height}
                         if preview:
-                            annotated = await run_in_threadpool(draw_tracking, frame, tracked)
+                            region = self.recording_region if self.recording_id else self.preview_region
+                            detections_in_area = [d for d in result['detections'] if region and inside_region(
+                                ((d['bbox_xyxy'][0] + d['bbox_xyxy'][2]) / (2 * width), d['bbox_xyxy'][3] / height), region)]
+                            annotated = await run_in_threadpool(draw_tracking, frame, detections_in_area, tracked, matching)
                             ok, jpeg = await run_in_threadpool(
                                 cv2.imencode, ".jpg", annotated, [cv2.IMWRITE_JPEG_QUALITY, 80]
                             )
@@ -1081,7 +1221,7 @@ class CameraWorker:
             self.status = "idle"
 
 
-async def get_worker(slug: str, detail: dict, acquire: bool = False, recording_id=None):
+async def get_worker(slug: str, detail: dict, acquire: bool = False, recording_id=None, direction=None, region=None):
     async with app.state.workers_lock:
         worker = app.state.workers.get(slug)
         if worker and not worker.active and worker.source != detail["source"]:
@@ -1095,6 +1235,8 @@ async def get_worker(slug: str, detail: dict, acquire: bool = False, recording_i
             worker.viewers += 1
         if recording_id is not None:
             worker.recording_id = recording_id
+            worker.count_direction = direction if worker.source == detail['source'] else None
+            worker.recording_region = region if worker.source == detail['source'] else None
             worker.batch_ready = False
             worker.counted_track_ids.clear()
             worker.centers.clear()
@@ -1179,13 +1321,17 @@ async def camera_stats(slug: str, source: Optional[Literal["jogjaprov", "jogjako
     worker = app.state.workers.get(slug)
     session = recording_snapshot(slug)
     current_source = worker.source if worker else source or "jogjaprov"
+    with database() as connection:
+        region = saved_region(connection, slug, current_source)
     return {
         "status": worker.status if worker else "idle",
         "error": worker.error if worker else None,
         "source": current_source,
-        "region": worker.region if worker else get_region(slug, current_source),
         "frame_size": worker.frame_size if worker else None,
+        'region': worker.recording_region if worker and worker.recording_id else region,
+        'saved_region': region,
         "visible_counts": worker.counts if worker else {name: 0 for name in CLASS_NAMES},
+        "count_direction": worker.visible_direction if worker else None,
         "recording": session,
         "recording_active": bool(worker and worker.recording_id),
     }
@@ -1198,23 +1344,21 @@ async def update_count_region(
     source: Optional[Literal["jogjaprov", "jogjakota"]] = None,
 ):
     if slug not in CAMERA_ROUTES:
-        raise HTTPException(404, "Kamera tidak ditemukan")
-    if isinstance(config, RectangleConfig):
-        if config.x + config.width > 1 or config.y + config.height > 1:
-            raise HTTPException(422, "Area hitung harus berada di dalam frame")
-        region = rectangle_region(**config.model_dump())
-    else:
-        region = config.model_dump()
-    validate_polygon(region)
+        raise HTTPException(404, 'Kamera tidak ditemukan.')
     worker = app.state.workers.get(slug)
-    if worker and source and source != worker.source:
-        raise HTTPException(409, "Sumber kamera berubah saat area sedang diatur")
-    current_source = worker.source if worker else source or "jogjaprov"
-    save_region(slug, current_source, region)
+    if worker and source and worker.source != source:
+        raise HTTPException(409, 'Sumber kamera berubah. Buka ulang editor area.')
+    selected_source = worker.source if worker else source or 'jogjaprov'
+    region = rectangle_region(**config.model_dump()) if isinstance(config, RectangleConfig) else config.model_dump()
+    if any(not (0 <= p['x'] <= 1 and 0 <= p['y'] <= 1) for p in region['points']):
+        raise HTTPException(422, 'Area harus berada di dalam gambar.')
+    validate_polygon(region)
+    save_region(slug, selected_source, region)
     if worker:
-        worker.region = region
-        worker.centers.clear()
-    return {"source": current_source, "region": region}
+        worker.preview_region = region
+        if not worker.recording_id:
+            worker.centers.clear()
+    return {'region': region, 'source': selected_source}
 
 
 @app.post("/api/cameras/{slug}/recording")
@@ -1228,8 +1372,13 @@ async def start_recording(
     if latest and latest["status"] == "recording":
         raise HTTPException(409, "Penghitungan kamera ini sudah berjalan")
     detail = await camera_detail(slug, source)
-    recording_id = start_recording_row(slug, detail["source"])
-    worker = await get_worker(slug, detail, recording_id=recording_id)
+    with database() as connection:
+        road = load_traffic_config(connection).roads.get(slug)
+        region = saved_region(connection, slug, detail['source'])
+    if not road or road.source != detail['source'] or road.direction not in DIRECTIONS or not region:
+        raise HTTPException(409, 'Atur area deteksi dan arah kendaraan untuk sumber kamera ini.')
+    recording_id = start_recording_row(slug, detail['source'], direction=road.direction, region=region)
+    worker = await get_worker(slug, detail, recording_id=recording_id, direction=road.direction, region=region)
     update_recording_source(recording_id, worker.source)
     return {"recording_id": recording_id, "status": worker.status, "started": True}
 
@@ -1254,6 +1403,112 @@ async def monitoring_status(batch_id: Optional[str] = None):
     if batch_id and not snapshot["batch_id"]:
         raise HTTPException(404, "Sesi pemantauan tidak ditemukan")
     return snapshot
+
+
+@app.get('/api/monitoring/sessions/{batch_id}/analysis')
+def monitoring_analysis(batch_id: str):
+    snapshot = monitoring_snapshot(batch_id)
+    if not snapshot['batch_id']:
+        raise HTTPException(404, 'Sesi pemantauan tidak ditemukan.')
+
+    samples, counts = {}, {}
+    with database() as connection:
+        batch = connection.execute('SELECT analysis_config,camera_locations FROM monitoring_batches WHERE batch_id=?', (batch_id,)).fetchone()
+        if not batch:
+            raise HTTPException(404, 'Sesi pemantauan tidak ditemukan.')
+        config = TrafficConfig.model_validate_json(batch['analysis_config']) if batch['analysis_config'] else TrafficConfig()
+        locations = json.loads(batch['camera_locations']) if batch['camera_locations'] else {}
+        for row in connection.execute(
+            'SELECT id,slug,source,analysis_roi,count_direction FROM recording_sessions WHERE batch_id=?', (batch_id,)
+        ):
+            samples[row['slug']] = row
+        for row in connection.execute(
+            'SELECT s.slug,c.direction,c.class_name,COUNT(*) AS total FROM crossings c '
+            'JOIN recording_sessions s ON s.id=c.session_id WHERE s.batch_id=? '
+            'GROUP BY s.slug,c.direction,c.class_name', (batch_id,)
+        ):
+            counts.setdefault((row['slug'], row['direction']), {})[row['class_name']] = row['total']
+
+    duration = snapshot['active_seconds']
+    workers = getattr(app.state, 'workers', {})
+    rows, weights = [], {}
+    for slug in samples:
+        sample = samples[slug]
+        road = config.roads.get(slug)
+        worker = workers.get(slug)
+        row = {'slug': slug, 'name': CAMERA_ROUTES.get(slug, (slug,))[0]}
+        if not batch['analysis_config']:
+            row['status'] = 'legacy_session'
+        elif not road or road.capacity_smp_hour is None:
+            row['status'] = 'uncalibrated'
+        elif snapshot['status'] not in ('recording', 'stopped') or (
+            snapshot['active'] and (
+                not worker or worker.recording_id != sample['id'] or worker.status != 'live'
+                or worker.last_frame_at is None or monotonic() - worker.last_frame_at > MONITORING_FRAME_FRESHNESS
+            )
+        ):
+            row['status'] = 'session_unavailable'
+        elif duration < config.minimum_active_seconds:
+            row['status'] = 'insufficient_duration'
+        elif sample['source'] != road.source or (
+            (sample['count_direction'] != road.direction or (snapshot['count_method'] == 'area_direction' and not sample['analysis_roi']))
+            if snapshot['count_method'] in ('direction', 'area_direction') else
+            road.roi_needs_confirmation or not sample['analysis_roi'] or json.loads(sample['analysis_roi']) != road.model_dump()['roi']
+        ):
+            row['status'] = 'calibration_mismatch'
+        else:
+            directional_counts = {name: counts.get((slug, road.direction), {}).get(name, 0) for name in road.factors}
+            metrics = road_metrics(road, directional_counts, duration)
+            weights[slug] = metrics['dj']
+            row.update(metrics, status='evaluated', counts=directional_counts, direction=road.direction,
+                       capacity_smp_hour=road.capacity_smp_hour, reference=road.reference)
+        rows.append(row)
+
+    approaches = {slug: info[1] for slug, info in CAMERA_ROUTES.items()}
+    for row in rows:
+        if row.get('potential_congestion'):
+            alternative = nearby_alternative(locations, weights, row['slug'], approaches)
+            if alternative:
+                slug = alternative['road_slug']
+                alternative['road_name'] = CAMERA_ROUTES.get(slug, (slug,))[0]
+            row['nearby_alternative'] = alternative
+    return {'batch_id': batch_id, 'session_status': snapshot['status'], 'active_seconds': duration,
+            'minimum_active_seconds': config.minimum_active_seconds, 'dj_threshold': DJ_LIMIT, 'roads': rows}
+
+
+@app.get('/api/traffic-calibration')
+def traffic_calibration_roads():
+    with database() as connection:
+        config = load_traffic_config(connection)
+    return {'roads': [{'slug': slug, 'name': info[0], 'source': config.roads[slug].source if slug in config.roads
+                       else ('jogjakota' if info[3] else 'jogjaprov')} for slug, info in CAMERA_ROUTES.items()],
+            'minimum_active_seconds': config.minimum_active_seconds}
+
+
+@app.get('/api/traffic-calibration/{slug}')
+def traffic_calibration(slug: str, source: Literal['jogjakota', 'jogjaprov']):
+    if slug not in CAMERA_ROUTES:
+        raise HTTPException(404, 'Ruas tidak ditemukan.')
+    with database() as connection:
+        road = load_traffic_config(connection).roads.get(slug)
+    return {'calibration': road if road and road.source == source else None}
+
+
+@app.put('/api/traffic-calibration/{slug}')
+async def save_traffic_calibration(slug: str, calibration: Calibration):
+    if slug not in CAMERA_ROUTES:
+        raise HTTPException(404, 'Ruas tidak ditemukan.')
+    values = calibration.model_dump()
+    with database() as connection:
+        connection.execute('BEGIN IMMEDIATE')
+        config = load_traffic_config(connection)
+        road = Road(**values)
+        config.roads[slug] = road
+        connection.execute('UPDATE traffic_settings SET config=? WHERE id=1', (config.model_dump_json(),))
+    worker = getattr(app.state, 'workers', {}).get(slug)
+    if worker:
+        worker.preview_direction = road.direction if worker.source == road.source else None
+    return {'calibration': road}
 
 
 @app.get("/api/monitoring/sessions")
@@ -1295,20 +1550,37 @@ async def start_monitoring():
     async with app.state.monitoring_lock:
         if monitoring_snapshot()["active"]:
             raise HTTPException(409, "Sesi pemantauan seluruh kamera sudah berjalan")
-        slugs = [c['slug'] for c in (await cameras())['cameras'] if c['available']]
-        if not slugs:
-            raise HTTPException(503, "Belum ada CCTV koridor yang tersedia")
-        details = await asyncio.gather(*(camera_detail(slug) for slug in slugs))
+        with database() as connection:
+            config = load_traffic_config(connection)
+            regions = {slug: region for slug, road in config.roads.items() if road.direction in DIRECTIONS
+                       and (region := saved_region(connection, slug, road.source))}
+        available = [camera for camera in (await cameras())['cameras'] if camera['available']]
+        if not available:
+            raise HTTPException(409, 'Belum ada CCTV koridor yang tersedia.')
+        missing = [camera['name'] for camera in available if camera['slug'] not in regions]
+        if missing:
+            raise HTTPException(409, 'Perekaman belum dimulai. Atur arah hitung dan area deteksi di Config untuk: ' + ', '.join(missing) + '.')
+        candidates = [camera['slug'] for camera in available]
+        resolved = await asyncio.gather(*(camera_detail(slug, config.roads[slug].source) for slug in candidates), return_exceptions=True)
+        participants = [(slug, detail) for slug, detail in zip(candidates, resolved)
+                        if isinstance(detail, dict) and detail['source'] == config.roads[slug].source
+                        and (not (worker := app.state.workers.get(slug)) or not worker.active or worker.source == detail['source'])]
+        ready = {slug for slug, _ in participants}
+        unavailable = [camera['name'] for camera in available if camera['slug'] not in ready]
+        if unavailable:
+            raise HTTPException(409, 'Perekaman belum dimulai. Periksa sumber CCTV untuk: ' + ', '.join(unavailable) + '.')
         batch_id = str(uuid4())
-        create_monitoring_batch(batch_id)
+        locations = {slug: coordinates for slug, detail in participants
+                     if (coordinates := camera_coordinates(detail.get('lat'), detail.get('lng'))) is not None}
+        create_monitoring_batch(batch_id, config, locations)
         sessions = {
-            slug: start_recording_row(slug, detail["source"], batch_id, status="preparing")
-            for slug, detail in zip(slugs, details)
+            slug: start_recording_row(slug, detail['source'], batch_id, status='preparing', direction=config.roads[slug].direction, region=regions[slug])
+            for slug, detail in participants
         }
         try:
             workers = await asyncio.gather(*(
-                get_worker(slug, detail, recording_id=sessions[slug])
-                for slug, detail in zip(slugs, details)
+                get_worker(slug, detail, recording_id=sessions[slug], direction=config.roads[slug].direction, region=regions[slug])
+                for slug, detail in participants
             ))
         except Exception:
             stop_monitoring_batch(batch_id, "interrupted")
@@ -1317,7 +1589,7 @@ async def start_monitoring():
                 if worker and worker.recording_id == recording_id:
                     worker.recording_id = None
             raise
-        for slug, detail, worker in zip(slugs, details, workers):
+        for (slug, _), worker in zip(participants, workers):
             update_recording_source(sessions[slug], worker.source)
         app.state.monitoring_watchdogs[batch_id] = asyncio.create_task(watch_monitoring_batch(batch_id))
         return monitoring_snapshot(batch_id)

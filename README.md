@@ -133,9 +133,9 @@ Ambil nilai `data[0].attributes.stream_url` dari respons JSON. URL dan ketersedi
 - `GET /api/cameras` menampilkan semua koridor sesuai urutan `CAMERA_ROUTES` di `backend/main.py`, termasuk `road_type`, `camera_title` dan `available`.
 - `GET /api/cameras/{slug}` mengambil detail kamera, termasuk `stream_url`.
 - Frontend memutar `GET /api/cameras/{slug}/tracking.mjpeg` dengan `source` dari entri katalog untuk live tracking; video menampilkan kotak deteksi, kelas, confidence, dan ID objek.
-- `GET /api/cameras/{slug}/stats` mengembalikan jumlah objek terlihat, total lintasan sesi terakhir, status worker, dan poligon area hitung.
-- `PUT /api/cameras/{slug}/region?source=jogjakota` dengan body `{"points":[{"x":0.2,"y":0.8},{"x":0.5,"y":0.2},{"x":0.8,"y":0.8}]}` menyimpan 3–64 titik berurutan. Koordinat relatif terhadap gambar (0–1); titik terakhir terhubung kembali ke titik pertama. Area kotak lama dibaca sebagai empat titik.
-- Aplikasi memiliki halaman **Live** untuk memilih koridor, serta **Pemantauan** untuk penghitungan semua koridor yang memiliki sumber saat sesi dibuat.
+- `GET /api/cameras/{slug}/stats` mengembalikan jumlah objek terlihat di seluruh gambar, total sesi terakhir, dan status worker.
+- `PUT /api/cameras/{slug}/region?source=jogjakota` menyimpan poligon area deteksi per ruas dan sumber kamera. Tombol **Atur area deteksi** tersedia di tayangan kamera.
+- Halaman **Pemantauan** memulai perekaman setelah semua kamera yang tersedia memiliki arah hitung dan area deteksi. Jika ada yang belum siap, peringatan menyebutkan nama ruasnya.
 - `POST /api/monitoring` memulai sesi penghitungan seluruh kamera; `DELETE /api/monitoring` menghentikan sesi aktif.
 - Sesi mulai menghitung setelah semua kamera peserta menghasilkan frame dan inferensi terbaru. Jika satu kamera bermasalah atau frame-nya lebih dari 6 detik, seluruh hitungan dijeda sampai semua kamera peserta siap lagi.
 - `GET /api/monitoring/sessions` mengembalikan daftar history sesi; pilih `batch_id` lewat `GET /api/monitoring?batch_id=...` untuk melihat hasil per kamera pada sesi tersebut.
@@ -144,7 +144,9 @@ Ambil nilai `data[0].attributes.stream_url` dari respons JSON. URL dan ketersedi
 - `GET /api/streams/{slug}/index.m3u8` tetap tersedia sebagai relay HLS tanpa anotasi.
 - `GET /api/cameras/{slug}/detections?conf=0.25` mengambil satu frame terbaru dari kamera dan mengembalikan deteksi YOLO dalam JSON. `conf` menerima nilai 0–1; jumlah objek berlaku untuk frame itu saja, bukan hitungan kendaraan unik.
 
-Klik **Atur area hitung** lalu **Gambar ulang** untuk mengetuk titik di sepanjang tepian jalan. Geser titik untuk mengoreksi bentuk atau ketuk sisi untuk menyisipkan titik. **Simpan area** menerapkan perubahan untuk kamera dan sumber tersebut; **Batal** mempertahankan area sebelumnya. Deteksi tetap berjalan pada seluruh frame. Saat sesi menghitung, kendaraan dihitung sekali per ID saat titik bawah-tengah kotak kendaraan bergerak dari luar ke dalam poligon.
+Pilih sumber dan arah pada tab **Config**, lalu buka tayangan kamera dan tandai poligon **Atur area deteksi**. Kendaraan bermotor hanya dihitung jika titik bawah-tengah kotaknya berada di dalam area dan bergerak konsisten sesuai arah pilihan. Setiap ID pelacakan dihitung sekali per sesi kamera. Sesi menyimpan area dan arah yang berlaku saat dimulai.
+
+Live view menampilkan kotak di dalam area saja. Kendaraan yang cocok dengan arah hitung ditandai hijau dan masuk jumlah searah. Jika sesi pemantauan sedang berjalan, live view memakai area dan arah sesi itu.
 
 Sesi dan event lintasan disimpan di SQLite `backend/traffic.sqlite3` (diabaikan Git). Record berlanjut di backend saat browser ditutup dan berhenti hanya saat tombol **Stop semua** digunakan. Jika proses backend mati, sesi aktif ditandai `interrupted` saat startup berikutnya; histori yang sudah ditulis tetap tersimpan. Ini hitungan per lintasan kamera, bukan pengenalan kendaraan lintas kamera atau antar-sesi.
 
@@ -159,6 +161,24 @@ curl 'http://localhost:8000/api/cameras/jalan-tugu/detections?conf=0.3'
 ```
 
 Untuk mengganti pilihan kamera, gunakan `slug` dari katalog pada `CAMERA_ROUTES`, lalu sesuaikan label arah asal dan arah menuju kota.
+
+## Analisis derajat kejenuhan dan ruas alternatif
+
+Pada halaman **Pemantauan**, lihat **Derajat kejenuhan ruas** saat sesi menghitung atau setelah sesi dihentikan. API pendukungnya `GET /api/monitoring/sessions/{batch_id}/analysis` dan tersedia di `/api/docs`. DJ merupakan estimasi berdasarkan rata-rata durasi aktif sesi; durasi jeda dikeluarkan. Sesi dijeda, sesi terlalu singkat, sesi lama tanpa catatan ROI, dan sampel yang tidak cocok dengan kalibrasi tidak diberi nilai DJ.
+
+Di **Config**, pilih ruas, sumber kamera, dan arah pada gambar. Untuk hitung kendaraan saja, parameter DJ boleh dikosongkan semua. Untuk menghitung DJ dan mencari rute, isi seluruh parameter DJ untuk cakupan arah dan lajur yang benar-benar terlihat di kamera. Pengaturan tersimpan di SQLite dan berlaku mulai sesi berikutnya tanpa restart. Sesi historis tidak dihitung ulang memakai konfigurasi baru.
+
+Jika sudah memiliki JSON lama, jalankan backend dengan `TRAFFIC_ANALYSIS_CONFIG` menunjuk file tersebut pada startup migrasi pertama (untuk Docker, mount file dan teruskan variabelnya). Impor hanya dilakukan saat database belum memiliki pengaturan; setelah itu SQLite menjadi sumber utama. Bentuk terluarnya `{"minimum_active_seconds": 900, "roads": {}}`. Isi `roads` dengan key slug dari `CAMERA_ROUTES`. Setiap ruas memerlukan:
+
+- `source`: `jogjakota` atau `jogjaprov`.
+- `direction`: arah pada gambar (`kiri_ke_kanan`, `kanan_ke_kiri`, `atas_ke_bawah`, `bawah_ke_atas`). Jika konfigurasi lama memakai arah diagonal, pilih ulang salah satu dari empat arah sebelum memulai sesi baru.
+- `capacity_smp_hour`: kapasitas dalam SMP/jam pada arah dan lajur yang sama; `factors`: faktor SMP untuk `Bus`, `Mobil Penumpang`, `Sepeda Motor`, dan `Truck`; `reference`: sumber kalibrasi atau acuan PKJI.
+
+Jika DJ di atas 0,85, aplikasi mencari ruas pada kelompok arah koridor yang sama (Barat, Utara, Timur, atau Selatan). Di antara ruas yang terukur pada sesi yang sama dan memiliki DJ paling tinggi 0,85, dipilih ruas dengan jarak garis lurus antarkamera terpendek. Jika jaraknya sama, dipilih DJ yang lebih rendah. Koordinat disimpan saat sesi dimulai. Jika tidak ada kandidat di kelompok yang sama atau koordinat sesi tidak tersedia, respons mengembalikan `nearby_alternative: null`. Petugas perlu memeriksa akses jalan sebelum memakai saran pengalihan.
+
+### Uji pelacak ByteTrack
+
+IoU tetap menjadi pelacak bawaan. Untuk menguji ByteTrack secara lokal, pasang dependensi opsional (`python -m pip install 'supervision==0.25.1' 'opencv-python<5'`) dan jalankan `TRAFFIC_TRACKER=bytetrack python run.py`. Bandingkan keduanya dengan hitungan manual per kelas pada rekaman dan arah yang sama sebelum memilih pelacak untuk penggunaan lapangan.
 
 ## Batasan
 

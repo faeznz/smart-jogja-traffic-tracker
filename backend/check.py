@@ -1,13 +1,104 @@
 import asyncio
 import tempfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
-import main
-from main import CAMERA_ROUTES, IouTracker, enters_region, fallback_cameras_from_catalog, proxy_target, rewrite_playlist
+from backend import main
+from backend.main import CAMERA_ROUTES, IouTracker, enters_region, fallback_cameras_from_catalog, proxy_target, rewrite_playlist
+from fastapi.testclient import TestClient
+
+
+def check_traffic_analysis():
+    settings = {'source': 'jogjakota', 'direction': 'kiri_ke_kanan', 'roi': main.DEFAULT_REGION['points'],
+                'capacity_smp_hour': 20, 'factors': dict.fromkeys(main.MOTOR_CLASSES, 1), 'reference': 'Simulasi uji'}
+    seed = main.TrafficConfig.model_validate({'roads': {
+        'jalan-tugu': {**settings, 'origin': 'A', 'destination': 'C'},
+        'jalan-magelang': {**settings, 'origin': 'A', 'destination': 'B'},
+        'jalan-affandi': {**settings, 'origin': 'B', 'destination': 'C'},
+        'jalan-bantul': settings,
+    }})
+    with tempfile.TemporaryDirectory() as directory, patch.object(main, 'DB_PATH', Path(directory) / 'test.sqlite3'), patch.object(main.app.state, 'workers', {}, create=True):
+        path = Path(directory) / 'legacy.json'
+        path.write_text(seed.model_dump_json(), encoding='utf-8')
+        with patch.dict(main.os.environ, {'TRAFFIC_ANALYSIS_CONFIG': str(path)}):
+            main.initialize_database()
+        client = TestClient(main.app)
+        calibration_url = '/api/traffic-calibration/jalan-tugu'
+        query_url = calibration_url + '?source=jogjakota'
+        assert client.get(query_url).json()['calibration']['capacity_smp_hour'] == '20'
+        updated = {**{key: value for key, value in settings.items() if key != 'roi'}, 'origin': 'A', 'destination': 'C', 'capacity_smp_hour': 40}
+        assert client.put('/api/cameras/jalan-tugu/region?source=jogjakota', json=main.DEFAULT_REGION).status_code == 200
+        assert client.get('/api/cameras/jalan-tugu/stats?source=jogjakota').json()['region'] == main.DEFAULT_REGION
+        with patch.object(main.app.state, 'monitoring_lock', asyncio.Lock(), create=True), patch.object(main, 'cameras', new=AsyncMock(return_value={'cameras': [
+            {'slug': 'jalan-tugu', 'name': 'Jalan Tugu', 'available': True},
+            {'slug': 'jalan-magelang', 'name': 'Jalan Magelang', 'available': True},
+        ]})), patch.object(main, 'camera_detail', new=AsyncMock()) as resolve_camera:
+            before = main.monitoring_snapshot()['batch_id']
+            blocked = client.post('/api/monitoring')
+            assert blocked.status_code == 409 and 'Jalan Magelang' in blocked.json()['detail']
+            assert main.monitoring_snapshot()['batch_id'] == before
+            resolve_camera.assert_not_awaited()
+        main.create_monitoring_batch('test', locations={
+            'jalan-tugu': (-7.8, 110.3), 'jalan-magelang': (-7.799, 110.3), 'jalan-affandi': (-7.798, 110.3),
+            'jalan-bantul': (-7.7999, 110.3),
+        })
+        assert client.put('/api/traffic-calibration/jalan-bantul', json={'source': 'jogjakota', 'direction': 'ke_kanan_bawah'}).status_code == 422
+        assert main.Road(source='jogjakota', direction='ke_kanan_bawah').direction == 'ke_kanan_bawah'
+        assert client.put(calibration_url, json={**updated, 'capacity_smp_hour': -1}).status_code == 422
+        assert client.put(calibration_url, json=updated).status_code == 200
+        with patch.dict(main.os.environ, {'TRAFFIC_ANALYSIS_CONFIG': str(path)}):
+            main.initialize_database()
+        assert client.get(query_url).json()['calibration']['capacity_smp_hour'] == '40'
+        main.create_monitoring_batch('next')
+        with main.database() as db:
+            frozen = db.execute("SELECT analysis_config FROM monitoring_batches WHERE batch_id='next'").fetchone()[0]
+        assert main.TrafficConfig.model_validate_json(frozen).roads['jalan-tugu'].capacity_smp_hour == 40
+        for slug, count in [('jalan-tugu', 18), ('jalan-magelang', 17), ('jalan-bantul', 2), ('jalan-affandi', 1)]:
+            session = main.start_recording_row(slug, 'jogjakota', 'test', direction='kiri_ke_kanan', region=main.DEFAULT_REGION)
+            main.update_recording_source(session, 'jogjakota')
+            for track_id in range(count):
+                main.save_crossing(session, track_id, 'Mobil Penumpang', 'kiri_ke_kanan')
+            main.save_crossing(session, 99, 'Mobil Penumpang', 'kanan_ke_kiri')
+        endpoint = '/api/monitoring/sessions/test/analysis'
+        assert client.get('/api/monitoring/sessions/missing/analysis').status_code == 404
+        now = datetime.now(timezone.utc)
+        with main.database() as db:
+            db.execute('UPDATE monitoring_batches SET started_at=?,stopped_at=?,status=? WHERE batch_id=?',
+                       ((now - timedelta(hours=1)).isoformat(), now.isoformat(), 'stopped', 'test'))
+        response = client.get(endpoint)
+        assert response.status_code == 200
+        roads = {row['slug']: row for row in response.json()['roads']}
+        assert roads['jalan-tugu']['potential_congestion'] is True
+        assert roads['jalan-tugu']['dj'] == 0.9
+        assert roads['jalan-magelang']['potential_congestion'] is False
+        assert roads['jalan-tugu']['counts']['Mobil Penumpang'] == 18
+        assert roads['jalan-tugu']['nearby_alternative'] == {
+            'road_slug': 'jalan-magelang', 'road_name': 'Jalan Magelang', 'dj': 0.85, 'distance_m': 111,
+        }
+        main.update_recording_source(session, 'jogjaprov')
+        roads = {row['slug']: row for row in client.get(endpoint).json()['roads']}
+        assert roads['jalan-affandi']['status'] == 'calibration_mismatch'
+        assert roads['jalan-tugu']['nearby_alternative']['road_slug'] == 'jalan-magelang'
+        with main.database() as db:
+            bantul_id = db.execute("SELECT id FROM recording_sessions WHERE batch_id='test' AND slug='jalan-bantul'").fetchone()[0]
+        for track_id in range(2, 18):
+            main.save_crossing(bantul_id, track_id, 'Mobil Penumpang', 'kiri_ke_kanan')
+        bantul = next(row for row in client.get(endpoint).json()['roads'] if row['slug'] == 'jalan-bantul')
+        assert bantul['potential_congestion'] and bantul['nearby_alternative'] is None
+        with main.database() as db:
+            db.execute("UPDATE monitoring_batches SET camera_locations=NULL WHERE batch_id='test'")
+        assert next(row for row in client.get(endpoint).json()['roads'] if row['slug'] == 'jalan-tugu')['nearby_alternative'] is None
+        with main.database() as db:
+            db.execute("UPDATE monitoring_batches SET count_method='area' WHERE batch_id='test'")
+            db.execute("UPDATE recording_sessions SET analysis_roi=? WHERE batch_id='test' AND slug='jalan-tugu'",
+                       (main.json.dumps(settings['roi']),))
+        assert main.monitoring_snapshot('test')['count_method'] == 'area'
+        assert next(row for row in client.get(endpoint).json()['roads'] if row['slug'] == 'jalan-tugu')['dj'] == 0.9
 
 
 def demo():
+    check_traffic_analysis()
     assert len(CAMERA_ROUTES) == 18
     stream = "https://cctv.jogjaprov.go.id/cctv-proxy/atcs-kota/streams/cam.stream.m3u8"
     assert proxy_target(stream, "cam.stream0001.ts").endswith("/cam.stream0001.ts")
@@ -34,6 +125,15 @@ def demo():
     track_id = tracker.update([detection])[0]["track_id"]
     assert tracker.update([{**detection, "bbox_xyxy": [11, 10, 31, 30]}])[0]["track_id"] == track_id
     assert tracker.update([{**detection, "class_id": 0}])[0]["track_id"] != track_id
+    path = [(0.10, .3), (0.11, .3), (0.12, .3), (0.13, .3)]
+    assert main.consistent_direction(path) == 'kiri_ke_kanan'
+    assert main.consistent_direction(path[::-1]) == 'kanan_ke_kiri'
+    assert main.consistent_direction([(0.5 + i * .004, 0.5 + i * .012)
+                                      for i in range(5)], 16 / 9) == 'atas_ke_bawah'
+    assert main.consistent_direction([(0.5 + i * .012, 0.5 + i * .006)
+                                      for i in range(5)], 16 / 9) == 'kiri_ke_kanan'
+    assert main.consistent_direction([(.10, .3), (.11, .3), (.10, .3), (.11, .3)]) is None
+    assert main.consistent_direction([(.10, .3), (.12, .3), (.14, .3), (.14, .34)]) is None
     region = main.rectangle_region(.25, .25, .5, .5)
     assert not enters_region(None, (0.5, 0.5), region)
     assert enters_region((0.1, 0.5), (0.3, 0.5), region)
@@ -63,15 +163,40 @@ def demo():
             frame = main.np.zeros((360, 640, 3), dtype=main.np.uint8)
             def detect_once(*_args):
                 worker.viewers = 0
-                # Default area on this frame is x=160..480, y=90..270.
                 return {"detections": [detection, {**detection, "bbox_xyxy": [200, 60, 240, 90]},
                                       {**detection, "bbox_xyxy": [200, 220, 240, 300]}]}
             cap = Mock()
             cap.get.return_value = 25.0
-            with patch("main.open_capture", return_value=cap), patch("main.read_frame", return_value=frame), patch("main.detect_frame", side_effect=detect_once):
+            with patch.object(main, 'open_capture', return_value=cap), patch.object(main, 'read_frame', return_value=frame), patch.object(main, 'detect_frame', side_effect=detect_once):
                 asyncio.run(worker.run())
             assert worker.frame_version == 1 and worker.status == "idle"
-            assert worker.counts['Sepeda Motor'] == sum(worker.counts.values()) == 1
+            assert sum(worker.counts.values()) == 0 and worker.visible_direction is None
+            worker.preview_direction = 'kiri_ke_kanan'
+            worker.preview_region = main.rectangle_region(0, 0, .4, .4)
+            for step in range(6):
+                matching = worker.update_tracks([
+                    {**detection, 'track_id': ident, 'bbox_xyxy': [x, 10, x + 40, 40]}
+                    for ident, x in [(1, 10 + step * 4), (2, 120 - step * 4), (3, 180 + step % 2), (4, 300 + step * 4)]
+                ], 640, 360)
+            assert [item['track_id'] for item in matching] == [1]
+            assert worker.counts['Sepeda Motor'] == 1 and worker.visible_direction == 'kiri_ke_kanan'
+            session = main.start_recording_row('sample-cam', 'jogjakota', direction='kiri_ke_kanan')
+            worker.recording_id = session
+            worker.count_direction = 'kiri_ke_kanan'
+            worker.recording_region = worker.preview_region
+
+            def trajectories():
+                for step in range(8):
+                    yield {'detections': [
+                        {**detection, 'bbox_xyxy': [x, y, x + 40, y + 30]}
+                        for x, y in [(10 + step * 7, 10), (120 - step * 7, 60), (300 + step % 2, 95)]
+                    ]}
+                worker.recording_id = None
+                yield {'detections': []}
+
+            with patch.object(main, 'open_capture', return_value=cap), patch.object(main, 'read_frame', return_value=frame), patch.object(main, 'read_sample', return_value=frame), patch.object(main, 'detect_frame', side_effect=trajectories()):
+                asyncio.run(worker.run())
+            assert main.recording_snapshot('sample-cam')['total_vehicles'] == 1
             with main.database() as connection:
                 connection.execute('INSERT INTO camera_regions(slug,source,x,y,width,height) VALUES(?,?,?,?,?,?)',
                                    ('sample-cam', 'jogjaprov', .25, .25, .5, .5))
@@ -151,10 +276,10 @@ def demo():
             main.app.state.snapshot_locks = {}
             thumbnail_frame = main.np.zeros((180, 320, 3), dtype=main.np.uint8)
             async def thumbnail_checks():
-                with patch("main.camera_detail", new=AsyncMock(return_value={
+                with patch.object(main, 'camera_detail', new=AsyncMock(return_value={
                     "source": "jogjaprov",
                     "stream_url": "https://cctv.jogjaprov.go.id/cctv-proxy/sample.m3u8",
-                })), patch("main.capture_frame", return_value=thumbnail_frame) as capture:
+                })), patch.object(main, 'capture_frame', return_value=thumbnail_frame) as capture:
                     first = await main.camera_snapshot("jalan-tugu")
                     second = await main.camera_snapshot("jalan-tugu")
                     assert first.media_type == "image/jpeg" and first.body.startswith(b"\xff\xd8")
