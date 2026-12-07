@@ -13,6 +13,8 @@ from fastapi.testclient import TestClient
 @patch.dict(os.environ, {"TRAFFIC_INFERENCE_DEVICE": "auto"})
 def check_inference_providers():
     cpu, cuda = "CPUExecutionProvider", "CUDAExecutionProvider"
+    coreml = "CoreMLExecutionProvider"
+    coreml_options = [(coreml, {"MLComputeUnits": "CPUAndGPU"}), cpu]
     model = str(main.MODEL_PATH)
     with patch.object(main.ort, "get_available_providers", return_value=[cpu]), \
             patch.object(main.ort, "InferenceSession") as create:
@@ -56,6 +58,29 @@ def check_inference_providers():
         create.assert_called_once_with(model, providers=[cpu])
         warn.assert_called_once()
 
+    with patch.object(main.sys, "platform", "darwin"), \
+            patch.object(main.ort, "get_available_providers", return_value=[coreml, cpu]), \
+            patch.object(main.ort, "InferenceSession") as create:
+        create.return_value.get_providers.return_value = [coreml, cpu]
+        assert main.create_inference_session() is create.return_value
+        create.assert_called_once_with(model, providers=coreml_options)
+
+    with patch.dict(os.environ, {"TRAFFIC_INFERENCE_DEVICE": "coreml"}), \
+            patch.object(main.ort, "get_available_providers", return_value=[coreml, cpu]), \
+            patch.object(main.ort, "InferenceSession") as create, \
+            patch.object(main.logger, "warning") as warn:
+        fallback = Mock()
+        create.side_effect = [RuntimeError("Core ML unavailable"), fallback]
+        assert main.create_inference_session() is fallback
+        assert [call.kwargs["providers"] for call in create.call_args_list] == [coreml_options, [cpu]]
+        warn.assert_called_once()
+
+    with patch.object(main.sys, "platform", "linux"), \
+            patch.object(main.ort, "get_available_providers", return_value=[coreml, cpu]), \
+            patch.object(main.ort, "InferenceSession") as create:
+        assert main.create_inference_session() is create.return_value
+        create.assert_called_once_with(model, providers=[cpu])
+
 
 def check_system_resources():
     nvml = system_resources.pynvml
@@ -82,8 +107,12 @@ def check_system_resources():
                     assert response.status_code == 200 and response.headers["Cache-Control"] == "no-store"
                     assert response.json() == {
                         "cpu_percent": 45, "ram_percent": 62, "gpu_percent": 27,
-                        "inference_mode": "gpu", "database_location": "local",
+                        "inference_mode": "gpu", "inference_provider": "CUDAExecutionProvider",
+                        "database_location": "local",
                     }
+                    model.get_providers.return_value = ["CoreMLExecutionProvider", "CPUExecutionProvider"]
+                    payload = client.get("/api/system/resources").json()
+                    assert payload["inference_mode"] == "gpu" and payload["inference_provider"] == "CoreMLExecutionProvider"
                     model.get_providers.return_value = ["CPUExecutionProvider"]
                     dsn.return_value = "postgresql://db.example.test/traffic"
                     payload = client.get("/api/system/resources").json()

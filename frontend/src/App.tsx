@@ -18,7 +18,7 @@ type AnalysisRoad = { slug: string; name: string } & (
   | { status: 'evaluated'; dj: number; smp_hour: number; capacity_smp_hour: number; potential_congestion: boolean; nearby_alternative?: { road_slug: string; road_name: string; dj: number; distance_m: number } | null }
 )
 type TrafficAnalysis = { roads: AnalysisRoad[]; minimum_active_seconds: number }
-type SystemResources = { cpu_percent: number; ram_percent: number; gpu_percent: number | null; inference_mode: 'cpu' | 'gpu'; database_location: 'local' | 'cloud' }
+type SystemResources = { cpu_percent: number; ram_percent: number; gpu_percent: number | null; inference_mode: 'cpu' | 'gpu'; inference_provider: string; database_location: 'local' | 'cloud' }
 
 const API = ''
 const DIRECTIONS = ['Utara', 'Timur', 'Selatan', 'Barat']
@@ -62,11 +62,13 @@ function ResourceStatus() {
   }, [])
 
   const percent = (value: number | null | undefined) => value == null ? '—' : `${Math.round(value)}%`
+  const provider = resources?.inference_provider === 'CoreMLExecutionProvider' ? 'Core ML'
+    : resources?.inference_provider === 'CUDAExecutionProvider' ? 'CUDA' : 'CPU'
   return <div className="resource-status" role="group" aria-label="Penggunaan sumber daya backend">
     <span title="Penggunaan CPU perangkat backend">CPU<strong>{percent(resources?.cpu_percent)}</strong></span>
     <span title="Penggunaan RAM perangkat backend">RAM<strong>{percent(resources?.ram_percent)}</strong></span>
     <span title="Penggunaan tertinggi dari GPU NVIDIA yang terbaca">GPU<strong>{percent(resources?.gpu_percent)}</strong></span>
-    <span className={`resource-mode${resources?.inference_mode === 'gpu' ? ' is-gpu' : ''}`} title="Mode inferensi YOLO">Mode<strong>{resources?.inference_mode.toUpperCase() ?? '—'}</strong></span>
+    <span className={`resource-mode${resources?.inference_mode === 'gpu' ? ' is-gpu' : ''}`} title={resources ? `Mode inferensi YOLO: ${provider}` : 'Mode inferensi YOLO'}>Mode<strong>{resources?.inference_mode.toUpperCase() ?? '—'}</strong></span>
     <span title="Lokasi database yang digunakan backend">DB<strong>{resources?.database_location === 'cloud' ? 'Cloud' : resources?.database_location === 'local' ? 'Lokal' : '—'}</strong></span>
   </div>
 }

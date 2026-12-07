@@ -58,7 +58,7 @@ docker run -d --pull=always --name arus-jogja \
 
 Buka `http://localhost:8000`. Pilih salah satu perintah. Keduanya menyimpan SQLite di volume `arus-data`; untuk [memakai PostgreSQL Cloud](#postgresql-opsional), ganti `-v arus-data:/data` dengan `--env-file .env.postgres`.
 
-`TRAFFIC_INFERENCE_DEVICE` menerima `auto` (default), `cuda` (mencoba CUDA, lalu memakai CPU jika gagal), atau `cpu` (tidak mencoba CUDA). Variabel ini juga bisa ditaruh di `.env.postgres`, tetapi tidak menggantikan `--gpus all`. Untuk memastikan CUDA aktif, lihat indikator **Mode GPU** atau cari `Provider inferensi ONNX: CUDAExecutionProvider` di `docker logs arus-jogja`. CUDA hanya dipakai untuk inferensi YOLO, bukan decoding stream.
+Di Docker Linux, `TRAFFIC_INFERENCE_DEVICE` menerima `auto` (default), `cuda` (mencoba CUDA, lalu memakai CPU jika gagal), atau `cpu` (tidak mencoba akselerator). Variabel ini juga bisa ditaruh di `.env.postgres`, tetapi tidak menggantikan `--gpus all`. Untuk memastikan CUDA aktif, lihat indikator **Mode GPU** atau cari `Provider inferensi ONNX: CUDAExecutionProvider` di `docker logs arus-jogja`. CUDA hanya dipakai untuk inferensi YOLO, bukan decoding stream.
 
 ### 1. Siapkan kebutuhan
 
@@ -108,6 +108,16 @@ python run.py
 Buka `http://localhost:8000`. Frontend dan API berjalan pada origin/port yang sama; endpoint API diawali `/api` dan Swagger tersedia di `http://localhost:8000/api/docs`. `python run.py` membangun frontend terlebih dahulu, lalu menjalankan server.
 
 Untuk menjalankan ulang, aktifkan virtual environment dan jalankan `python run.py` dari root project. Hentikan server dengan `Ctrl+C`.
+
+### GPU Apple Silicon (Core ML)
+
+Jalankan aplikasi langsung di macOS, bukan di Docker. ONNX Runtime macOS memilih Core ML otomatis jika tersedia, setelah CUDA dan sebelum CPU. Untuk memilih Core ML secara eksplisit:
+
+```bash
+TRAFFIC_INFERENCE_DEVICE=coreml python run.py
+```
+
+Backend memilih opsi `CPUAndGPU`: Core ML dapat memakai GPU Apple, dan operasi yang tidak didukung dapat tetap berjalan di CPU. Cek `Provider inferensi ONNX: CoreMLExecutionProvider` pada log startup atau arahkan kursor ke indikator **Mode GPU**. Persentase GPU Apple tetap `—` karena pembacaan penggunaan GPU saat ini hanya mendukung NVIDIA. Jika Core ML gagal dimuat, aplikasi kembali ke CPU; gunakan `TRAFFIC_INFERENCE_DEVICE=cpu` untuk melewati percobaan akselerasi.
 
 ### PostgreSQL (opsional)
 

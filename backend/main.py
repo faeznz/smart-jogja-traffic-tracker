@@ -5,6 +5,7 @@ import logging
 import math
 import os
 import re
+import sys
 import threading
 from uuid import uuid4
 from contextlib import asynccontextmanager
@@ -74,37 +75,62 @@ CAMERA_ROUTES = {
 PROVINCIAL_POINTS = {
 }
 
+CPU_PROVIDER = "CPUExecutionProvider"
+CUDA_PROVIDER = "CUDAExecutionProvider"
+COREML_PROVIDER = "CoreMLExecutionProvider"
+
+
+def preload_cuda():
+    preload = getattr(ort, "preload_dlls", None)
+    if preload is not None:
+        try:
+            # ONNX Runtime's NVIDIA wheels provide CUDA/cuDNN in site-packages.
+            preload(directory="")
+        except (OSError, RuntimeError, ImportError) as exc:
+            logger.warning("Gagal memuat library CUDA dari paket NVIDIA: %s", exc)
+
 
 def create_inference_session():
-    cpu = "CPUExecutionProvider"
-    cuda = "CUDAExecutionProvider"
     device = os.environ.get("TRAFFIC_INFERENCE_DEVICE", "auto").strip().lower()
-    if device not in ("auto", "cuda", "cpu"):
-        raise ValueError("TRAFFIC_INFERENCE_DEVICE harus auto, cuda, atau cpu.")
-    if device != "cpu" and cuda in ort.get_available_providers():
-        preload = getattr(ort, "preload_dlls", None)
-        if preload is not None:
-            try:
-                # ONNX Runtime's NVIDIA wheels provide CUDA/cuDNN in site-packages.
-                preload(directory="")
-            except (OSError, RuntimeError, ImportError) as exc:
-                logger.warning("Gagal memuat library CUDA dari paket NVIDIA: %s", exc)
+    preferred = {
+        "auto": [CUDA_PROVIDER, COREML_PROVIDER] if sys.platform == "darwin" else [CUDA_PROVIDER],
+        "cuda": [CUDA_PROVIDER],
+        "coreml": [COREML_PROVIDER],
+        "cpu": [],
+    }
+    if device not in preferred:
+        raise ValueError("TRAFFIC_INFERENCE_DEVICE harus auto, cuda, coreml, atau cpu.")
+
+    available = ort.get_available_providers() if preferred[device] else []
+    cpu_session = None
+    for provider in preferred[device]:
+        if provider not in available:
+            if device != "auto":
+                logger.warning("Provider %s tidak tersedia; inferensi memakai CPU.", provider)
+            continue
+
+        if provider == CUDA_PROVIDER:
+            preload_cuda()
+            providers = [provider, CPU_PROVIDER]
+        else:
+            providers = [(provider, {"MLComputeUnits": "CPUAndGPU"}), CPU_PROVIDER]
+
         try:
-            session = ort.InferenceSession(str(MODEL_PATH), providers=[cuda, cpu])
+            session = ort.InferenceSession(str(MODEL_PATH), providers=providers)
         except Exception as exc:
-            logger.warning("Inisialisasi CUDA gagal; mencoba CPU: %s", exc)
+            logger.warning("Inisialisasi %s gagal: %s", provider, exc)
         else:
             # ONNX Runtime can return a CPU session instead of raising.
-            if cuda in session.get_providers():
-                logger.info("Provider inferensi ONNX: %s", cuda)
-            else:
-                logger.warning("Provider CUDA tidak aktif; inferensi memakai %s", cpu)
-            return session
-    elif device == "cuda":
-        logger.warning("Provider CUDA tidak tersedia di runtime ini; inferensi memakai %s", cpu)
-    session = ort.InferenceSession(str(MODEL_PATH), providers=[cpu])
-    logger.info("Provider inferensi ONNX: %s", cpu)
-    return session
+            if provider in session.get_providers():
+                logger.info("Provider inferensi ONNX: %s", provider)
+                return session
+            logger.warning("Provider %s tidak aktif.", provider)
+            cpu_session = session
+
+    if cpu_session is None:
+        cpu_session = ort.InferenceSession(str(MODEL_PATH), providers=[CPU_PROVIDER])
+    logger.info("Provider inferensi ONNX: %s", CPU_PROVIDER)
+    return cpu_session
 
 
 @asynccontextmanager
@@ -160,9 +186,11 @@ WEB_ROOT = Path(__file__).resolve().parent.parent / "frontend" / "dist"
 def system_resource_status(response: Response):
     response.headers["Cache-Control"] = "no-store"
     providers = app.state.model.get_providers()
+    accelerator = next((provider for provider in providers if provider in (CUDA_PROVIDER, COREML_PROVIDER)), None)
     return {
         **app.state.system_resources.sample(),
-        "inference_mode": "gpu" if "CUDAExecutionProvider" in providers else "cpu",
+        "inference_mode": "gpu" if accelerator else "cpu",
+        "inference_provider": accelerator or CPU_PROVIDER,
         "database_location": database_location(postgres_dsn()),
     }
 
