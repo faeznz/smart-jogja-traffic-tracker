@@ -47,6 +47,11 @@ def check_traffic_analysis():
         assert main.Road(source='jogjakota', direction='ke_kanan_bawah').direction == 'ke_kanan_bawah'
         assert client.put(calibration_url, json={**updated, 'capacity_smp_hour': -1}).status_code == 422
         assert client.put(calibration_url, json=updated).status_code == 200
+        assert client.patch(calibration_url + '/direction', json={'source': 'jogjakota', 'direction': 'bawah_ke_atas'}).json()['direction'] == 'bawah_ke_atas'
+        revised = client.get(query_url).json()['calibration']
+        assert revised['direction'] == 'bawah_ke_atas' and revised['capacity_smp_hour'] == '40'
+        assert revised['reference'] == settings['reference'] and revised['factors']['Bus'] == '1'
+        assert client.patch(calibration_url + '/direction', json={'source': 'jogjaprov', 'direction': 'bawah_ke_atas'}).status_code == 409
         with patch.dict(main.os.environ, {'TRAFFIC_ANALYSIS_CONFIG': str(path)}):
             main.initialize_database()
         assert client.get(query_url).json()['calibration']['capacity_smp_hour'] == '40'
@@ -126,14 +131,14 @@ def demo():
     assert tracker.update([{**detection, "bbox_xyxy": [11, 10, 31, 30]}])[0]["track_id"] == track_id
     assert tracker.update([{**detection, "class_id": 0}])[0]["track_id"] != track_id
     path = [(0.10, .3), (0.11, .3), (0.12, .3), (0.13, .3)]
-    assert main.consistent_direction(path) == 'kiri_ke_kanan'
-    assert main.consistent_direction(path[::-1]) == 'kanan_ke_kiri'
-    assert main.consistent_direction([(0.5 + i * .004, 0.5 + i * .012)
-                                      for i in range(5)], 16 / 9) == 'atas_ke_bawah'
-    assert main.consistent_direction([(0.5 + i * .012, 0.5 + i * .006)
-                                      for i in range(5)], 16 / 9) == 'kiri_ke_kanan'
-    assert main.consistent_direction([(.10, .3), (.11, .3), (.10, .3), (.11, .3)]) is None
-    assert main.consistent_direction([(.10, .3), (.12, .3), (.14, .3), (.14, .34)]) is None
+    assert main.moves_in_direction(path, 'kiri_ke_kanan')
+    assert main.moves_in_direction(path[::-1], 'kanan_ke_kiri')
+    assert not main.moves_in_direction(path[::-1], 'kiri_ke_kanan')
+    downward = [(0.5 + i * .002, 0.5 + i * .012) for i in range(5)]
+    assert main.moves_in_direction(downward, 'atas_ke_bawah', 16 / 9)
+    assert not main.moves_in_direction(downward, 'kiri_ke_kanan', 16 / 9)
+    assert not main.moves_in_direction([(.10, .3), (.11, .3), (.10, .3), (.11, .3)], 'kiri_ke_kanan')
+    assert not main.moves_in_direction([(.10, .3), (.12, .3), (.14, .3), (.14, .34)], 'kiri_ke_kanan')
     region = main.rectangle_region(.25, .25, .5, .5)
     assert not enters_region(None, (0.5, 0.5), region)
     assert enters_region((0.1, 0.5), (0.3, 0.5), region)
@@ -175,8 +180,9 @@ def demo():
             worker.preview_region = main.rectangle_region(0, 0, .4, .4)
             for step in range(6):
                 matching = worker.update_tracks([
-                    {**detection, 'track_id': ident, 'bbox_xyxy': [x, 10, x + 40, 40]}
-                    for ident, x in [(1, 10 + step * 4), (2, 120 - step * 4), (3, 180 + step % 2), (4, 300 + step * 4)]
+                    {**detection, 'track_id': ident, 'bbox_xyxy': [x, y, x + 40, y + 30]}
+                    for ident, x, y in [(1, 10 + step * 4, 10 + step * 5), (2, 120 - step * 4, 10),
+                                        (3, 180 + step % 2, 10), (4, 300 + step * 4, 10)]
                 ], 640, 360)
             assert [item['track_id'] for item in matching] == [1]
             assert worker.counts['Sepeda Motor'] == 1 and worker.visible_direction == 'kiri_ke_kanan'
@@ -189,7 +195,7 @@ def demo():
                 for step in range(8):
                     yield {'detections': [
                         {**detection, 'bbox_xyxy': [x, y, x + 40, y + 30]}
-                        for x, y in [(10 + step * 7, 10), (120 - step * 7, 60), (300 + step % 2, 95)]
+                        for x, y in [(10 + step * 7, 10 + step * 8), (120 - step * 7, 90), (300 + step % 2, 95)]
                     ]}
                 worker.recording_id = None
                 yield {'detections': []}

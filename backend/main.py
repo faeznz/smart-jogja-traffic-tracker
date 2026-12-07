@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import logging
 import math
@@ -24,7 +25,7 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
-from backend.traffic_analysis import DIRECTIONS, DJ_LIMIT, Calibration, Road, TrafficConfig, camera_coordinates, nearby_alternative, road_metrics
+from backend.traffic_analysis import DIRECTIONS, DJ_LIMIT, Calibration, Direction, Road, TrafficConfig, camera_coordinates, nearby_alternative, road_metrics
 
 BASE_URL = "https://cctv.jogjaprov.go.id"
 API_URL = f"{BASE_URL}/api/v1"
@@ -985,16 +986,22 @@ def enters_region(previous: Optional[tuple[float, float]], current: tuple[float,
     return previous is not None and not inside_region(previous, region) and inside_region(current, region)
 
 
-def consistent_direction(points, aspect_ratio=1.0):
+DIRECTION_MIN_COSINE = math.cos(math.radians(70))
+
+
+def moves_in_direction(points, direction, aspect_ratio=1.0):
     if len(points) < 4:
-        return None
+        return False
     first, last = points[0], points[-1]
     dx, dy = last[0] - first[0], last[1] - first[1]
     if max(abs(dx), abs(dy)) < .025:
-        return None
+        return False
     # Correct the angle for rectangular video frames before projecting movement.
     dx *= aspect_ratio
     length = math.hypot(dx, dy)
+    forward_along_axis = (dx, dy, -dx, -dy)[DIRECTIONS.index(direction)]
+    if forward_along_axis < DIRECTION_MIN_COSINE * length:
+        return False
     ux, uy = dx / length, dy / length
 
     def delta(a, b):
@@ -1003,14 +1010,13 @@ def consistent_direction(points, aspect_ratio=1.0):
     steps = [x * ux + y * uy for x, y in (delta(a, b) for a, b in zip(points, points[1:]))]
     forward = sum(step for step in steps if step > 0)
     if sum(step >= .001 for step in steps) < 3 or forward < 3 * -sum(step for step in steps if step < 0):
-        return None
+        return False
     # A turn or a single jump should not determine the entire track's direction.
     mid = len(points) // 2
     for x, y in (delta(first, points[mid]), delta(points[mid], last)):
         if x * ux + y * uy < .82 * math.hypot(x, y):
-            return None
-    sector = math.floor(math.atan2(dy, dx) / (math.pi / 2) + .5) % 4
-    return DIRECTIONS[sector]
+            return False
+    return True
 
 
 class CameraWorker:
@@ -1072,7 +1078,7 @@ class CameraWorker:
             # Use a longer window at preview FPS so slower tracks can still cross the movement threshold.
             points = (*self.centers.get(track_id, ())[-11:], point)
             next_centers[track_id] = points
-            if not direction or consistent_direction(points, width / height) != direction:
+            if not direction or not moves_in_direction(points, direction, width / height):
                 continue
             self.counts[name] += 1
             matching.append(detection)
@@ -1286,6 +1292,67 @@ def validate_polygon(region):
         raise HTTPException(422, 'Area terlalu kecil atau titik-titiknya segaris.')
 
 
+@app.get('/api/camera-grid/stream')
+async def camera_grid_stream(camera: list[str] = Query(min_length=1, max_length=len(CAMERA_ROUTES))):
+    sources = {}
+    for value in camera:
+        slug, _, source = value.partition(':')
+        if slug not in CAMERA_ROUTES or source not in ('jogjaprov', 'jogjakota') or slug in sources:
+            raise HTTPException(422, 'Pilihan kamera grid tidak valid.')
+        sources[slug] = source
+
+    async def subscribe(slug, source):
+        detail = await camera_detail(slug, source)
+        return await get_worker(slug, detail, acquire=True)
+
+    async def events():
+        workers, versions, failures = {}, {}, {}
+        pending = {slug: asyncio.create_task(subscribe(slug, source)) for slug, source in sources.items()}
+        heartbeat = monotonic()
+        try:
+            while True:
+                now = monotonic()
+                for slug, task in list(pending.items()):
+                    if not task.done():
+                        continue
+                    del pending[slug]
+                    try:
+                        workers[slug] = task.result()
+                    except Exception:
+                        failures[slug] = now + 5
+                        yield f'event: camera-error\ndata: {slug}\n\n'
+                for slug, retry_at in list(failures.items()):
+                    if now >= retry_at:
+                        del failures[slug]
+                        pending[slug] = asyncio.create_task(subscribe(slug, sources[slug]))
+                for slug, worker in workers.items():
+                    fresh = worker.status == 'live' and worker.last_frame_at is not None and now - worker.last_frame_at <= MONITORING_FRAME_FRESHNESS
+                    if fresh and worker.latest_jpeg and versions.get(slug) != worker.frame_version:
+                        versions[slug] = worker.frame_version
+                        frame = base64.b64encode(worker.latest_jpeg).decode('ascii')
+                        yield f'event: frame\ndata: {slug}:{frame}\n\n'
+                    elif not fresh and (worker.status == 'error' or slug in versions) and versions.get(slug) != -1:
+                        versions[slug] = -1
+                        yield f'event: camera-error\ndata: {slug}\n\n'
+                if now >= heartbeat:
+                    yield ': heartbeat\n\n'
+                    heartbeat = now + 10
+                await asyncio.sleep(.25)
+        finally:
+            # StreamingResponse cancels its task group when the browser leaves the grid.
+            import anyio
+            with anyio.CancelScope(shield=True):
+                for task in pending.values():
+                    task.cancel()
+                results = await asyncio.gather(*pending.values(), return_exceptions=True)
+                await asyncio.gather(*(release_worker(worker) for worker in [*workers.values(), *results]
+                                       if not isinstance(worker, BaseException)))
+
+    return StreamingResponse(events(), media_type='text/event-stream', headers={
+        'Cache-Control': 'no-cache, no-transform', 'X-Accel-Buffering': 'no',
+    })
+
+
 @app.get("/api/cameras/{slug}/tracking.mjpeg")
 async def tracking(
     slug: str,
@@ -1332,6 +1399,7 @@ async def camera_stats(slug: str, source: Optional[Literal["jogjaprov", "jogjako
         'saved_region': region,
         "visible_counts": worker.counts if worker else {name: 0 for name in CLASS_NAMES},
         "count_direction": worker.visible_direction if worker else None,
+        'configured_direction': worker.preview_direction if worker else None,
         "recording": session,
         "recording_active": bool(worker and worker.recording_id),
     }
@@ -1509,6 +1577,32 @@ async def save_traffic_calibration(slug: str, calibration: Calibration):
     if worker:
         worker.preview_direction = road.direction if worker.source == road.source else None
     return {'calibration': road}
+
+
+class CameraDirectionUpdate(BaseModel):
+    source: Literal['jogjakota', 'jogjaprov']
+    direction: Direction
+
+
+@app.patch('/api/traffic-calibration/{slug}/direction')
+async def save_camera_direction(slug: str, update: CameraDirectionUpdate):
+    if slug not in CAMERA_ROUTES:
+        raise HTTPException(404, 'Ruas tidak ditemukan.')
+    worker = getattr(app.state, 'workers', {}).get(slug)
+    if worker and worker.active and worker.source != update.source:
+        raise HTTPException(409, 'Sumber kamera berubah. Tunggu tayangan terbaru sebelum menyimpan.')
+    with database() as connection:
+        connection.execute('BEGIN IMMEDIATE')
+        config = load_traffic_config(connection)
+        existing = config.roads.get(slug)
+        if existing and existing.source != update.source and existing.capacity_smp_hour is not None:
+            raise HTTPException(409, 'Parameter DJ tersimpan untuk sumber lain. Ubah sumber melalui Config.')
+        road = existing.model_copy(update={'direction': update.direction}) if existing and existing.source == update.source else Road(**update.model_dump())
+        config.roads[slug] = road
+        connection.execute('UPDATE traffic_settings SET config=? WHERE id=1', (config.model_dump_json(),))
+    if worker and worker.source == update.source:
+        worker.preview_direction = road.direction
+    return {'direction': road.direction}
 
 
 @app.get("/api/monitoring/sessions")

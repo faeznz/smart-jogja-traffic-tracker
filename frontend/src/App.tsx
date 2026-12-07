@@ -8,7 +8,7 @@ type Counts = Record<string, number>
 type RecordingInfo = { id: number; status: string; started_at: string; stopped_at: string | null; crossed_counts: Counts; total_vehicles: number }
 type RegionPoint = { x: number; y: number }
 type Region = { points: RegionPoint[] }
-type CameraStats = { status: string; error: string | null; source: string; count_direction: keyof typeof COUNT_DIRECTIONS | null; visible_counts: Counts; recording: RecordingInfo | null; recording_active: boolean; frame_size: { width: number; height: number } | null; region: Region | null; saved_region: Region | null }
+type CameraStats = { status: string; error: string | null; source: string; count_direction: keyof typeof COUNT_DIRECTIONS | null; configured_direction?: keyof typeof COUNT_DIRECTIONS | null; visible_counts: Counts; recording: RecordingInfo | null; recording_active: boolean; frame_size: { width: number; height: number } | null; region: Region | null; saved_region: Region | null }
 type MonitoringCamera = { slug: string; source: string; location?: [number, number] | null; status: string; counting_status: string; error: string | null; visible_counts: Counts; crossed_counts: Counts; total_vehicles: number }
 type MonitoringSnapshot = { active: boolean; status: string; batch_id: string | null; count_method?: 'area' | 'direction' | 'area_direction'; requested_at: string | null; started_at: string | null; stopped_at: string | null; paused_since: string | null; paused_seconds: number; active_seconds: number; cameras: MonitoringCamera[] }
 type SessionHistoryItem = { batch_id: string; requested_at: string; started_at: string | null; stopped_at: string | null; paused_since: string | null; paused_seconds: number; active_seconds: number; active: boolean; status: string; camera_count: number; crossed_counts: Counts; total_vehicles: number }
@@ -362,7 +362,40 @@ function cameraCountingLabel(camera: MonitoringCamera) {
   return camera.status === 'live' ? 'Preview' : camera.status
 }
 
-function Player({ camera, stats }: { camera: CameraInfo; stats: CameraStats | null }) {
+function CameraDirectionControl({ slug, stats }: { slug: string; stats: CameraStats | null }) {
+  const [message, setMessage] = useState('')
+  const [failed, setFailed] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [saved, setSaved] = useState<{ direction: keyof typeof COUNT_DIRECTIONS; previous: CameraStats['configured_direction'] } | null>(null)
+  const current = saved && stats?.configured_direction === saved.previous ? saved.direction : stats?.configured_direction
+  const save = async (direction: keyof typeof COUNT_DIRECTIONS) => {
+    if (!stats || busy) return
+    setBusy(true)
+    setMessage('')
+    setFailed(false)
+    try {
+      const response = await fetch(`${API}/api/traffic-calibration/${encodeURIComponent(slug)}/direction`, {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ source: stats.source, direction }),
+      })
+      const result = await response.json()
+      if (!response.ok) throw new Error(typeof result.detail === 'string' ? result.detail : 'Arah gagal disimpan.')
+      setSaved({ direction, previous: stats.configured_direction })
+      setMessage(stats.recording_active ? 'Arah tersimpan untuk sesi berikutnya.' : 'Arah hitung tersimpan.')
+    } catch (error) {
+      setFailed(true)
+      setMessage(error instanceof Error ? error.message : 'Arah gagal disimpan.')
+    } finally { setBusy(false) }
+  }
+  return <section className="camera-direction" aria-label="Arah hitung">
+    <h3>Arah hitung</h3>
+    <p>Pilih arah kendaraan pada tayangan.</p>
+    <div className="camera-direction-grid" role="group" aria-label="Pilih arah kendaraan">{(Object.keys(COUNT_DIRECTIONS) as (keyof typeof COUNT_DIRECTIONS)[]).map(direction =>
+      <button key={direction} type="button" aria-pressed={current === direction} disabled={!stats || busy} onClick={() => void save(direction)}>{COUNT_DIRECTIONS[direction]}</button>)}</div>
+    {message && <p className={failed ? 'inline-error' : undefined} role={failed ? 'alert' : 'status'}>{message}</p>}
+  </section>
+}
+
+function Player({ camera, stats, onAreaSaved }: { camera: CameraInfo; stats: CameraStats | null; onAreaSaved: (region: Region, source: string) => void }) {
   const [state, setState] = useState('Menghubungkan ke kamera')
   const [draft, setDraft] = useState<RegionPoint[] | null>(null)
   const [cursor, setCursor] = useState({ x: .5, y: .5 })
@@ -382,6 +415,7 @@ function Player({ camera, stats }: { camera: CameraInfo; stats: CameraStats | nu
       })
       const result = await response.json()
       if (!response.ok) throw new Error(typeof result.detail === 'string' ? result.detail : 'Periksa bentuk area lalu coba lagi.')
+      onAreaSaved(result.region, stats.source)
       setDraft(null)
       setMessage(stats.recording_active ? 'Area tersimpan untuk sesi berikutnya.' : 'Area deteksi tersimpan.')
     } catch (error) { setMessage(error instanceof Error ? error.message : 'Area gagal disimpan.') }
@@ -413,22 +447,28 @@ function Player({ camera, stats }: { camera: CameraInfo; stats: CameraStats | nu
           }
         }}>
         {points.length >= 3 ? <polygon points={points.map(p => `${p.x * frame.width},${p.y * frame.height}`).join(' ')} /> : <polyline points={points.map(p => `${p.x * frame.width},${p.y * frame.height}`).join(' ')} />}
-        {draft && points.map((p, index) => <circle key={index} cx={p.x * frame.width} cy={p.y * frame.height} r={Math.min(frame.width, frame.height) * .008} />)}
+        {draft && points.map((p, index) => <g className="area-vertex" key={index} transform={`translate(${p.x * frame.width} ${p.y * frame.height})`}>
+          <circle r={Math.min(frame.width, frame.height) * .014} /><text textAnchor="middle" dominantBaseline="central" fontSize={Math.min(frame.width, frame.height) * .016}>{index + 1}</text>
+        </g>)}
         {draft && <circle className="area-cursor" cx={cursor.x * frame.width} cy={cursor.y * frame.height} r={Math.min(frame.width, frame.height) * .014} />}
       </svg>}
       <div className="video-status"><span className={state === 'Deteksi aktif' ? 'status-dot live' : 'status-dot'} />{state === 'Deteksi aktif' ? 'LIVE · YOLO26N' : state}</div>
     </> : <div className="video-empty"><div className="empty-camera"><Camera size={24} /></div><strong>Pilih titik akses untuk memulai</strong><span>Video dan deteksi kendaraan akan ditampilkan di sini</span></div>}
     <span className="video-watermark">ARUS JOGJA <i>·</i> ATCS</span>
   </div>
+  <section className="camera-area-editor" aria-label="Editor area deteksi">
+    <div className="camera-area-heading"><h3>Area deteksi</h3><span>{draft ? `${draft.length} titik` : stats?.saved_region ? 'Area tersimpan' : 'Belum diatur'}</span></div>
+    <p>{draft ? 'Tandai minimal tiga titik di tepi jalur secara berurutan. Gunakan tombol panah dan Enter jika memakai keyboard.' : 'Tandai bagian jalan yang ingin dihitung pada tayangan.'}</p>
   <div className="modal-video-controls">
     {draft ? <>
       <button className="button secondary-button" disabled={busy || !draft.length} onClick={() => setDraft(draft.slice(0, -1))}>Urungkan titik</button>
+      <button className="button secondary-button" disabled={busy || !draft.length} onClick={() => { setDraft([]); overlay.current?.focus() }}>Gambar ulang</button>
       <button className="button secondary-button" disabled={busy} onClick={() => { setDraft(null); setMessage('') }}>Batal</button>
       <button className="button primary-button" disabled={busy || draft.length < 3} onClick={save}>{busy ? 'Menyimpan…' : 'Simpan area'}</button>
-    </> : <button className="button secondary-button" disabled={!frame || stats?.status !== 'live'} onClick={() => { setDraft([]); setMessage(''); requestAnimationFrame(() => overlay.current?.focus()) }}>Atur area deteksi</button>}
+    </> : <button className="button secondary-button" disabled={!frame || stats?.status !== 'live'} onClick={() => { setDraft(stats?.saved_region?.points ?? []); setMessage(''); requestAnimationFrame(() => overlay.current?.focus()) }}>Atur area deteksi</button>}
   </div>
-  {draft && <p className="inline-hint">Klik minimal tiga titik di tepi area. Dengan keyboard, gerakkan kursor dengan tombol panah dan tekan Enter untuk menambah titik.</p>}
   {message && <p className="inline-hint" role="status">{message}</p>}
+  </section>
   </>
 }
 
@@ -513,15 +553,37 @@ function CorridorMap({ cameras, onOpen }: { cameras: CameraInfo[]; onOpen: (came
   return <aside className="corridor-map" aria-label="Peta titik CCTV Yogyakarta"><div className="map-canvas" ref={container} /></aside>
 }
 
-function LiveGridFeed({ slug, source, name }: { slug: string; source: string; name: string }) {
-  const [state, setState] = useState<'loading' | 'live' | 'error'>('loading')
-  const [attempt, setAttempt] = useState(0)
+function LiveGridFeed({ frame, failed, name, retry }: { frame?: string; failed: boolean; name: string; retry: () => void }) {
   return <div className="live-grid-feed">
-    <img key={attempt} src={`${API}/api/cameras/${encodeURIComponent(slug)}/tracking.mjpeg?source=${encodeURIComponent(source)}&attempt=${attempt}`} loading="lazy" alt={`Tayangan ${name}`} onLoad={() => setState('live')} onError={() => setState('error')} />
-    {state !== 'live' && <div className="live-grid-message">
-      {state === 'loading' ? <span role="status" aria-label={`Menghubungkan ke ${name}`}><RefreshCw className="live-grid-spinner" size={20} aria-hidden="true" /></span> : <button className="live-grid-retry" aria-label={`Muat ulang ${name}`} title={`Tayangan gagal dimuat. Muat ulang ${name}.`} onClick={() => { setState('loading'); setAttempt(value => value + 1) }}><RefreshCw size={20} aria-hidden="true" /></button>}
+    {frame && !failed ? <img src={`data:image/jpeg;base64,${frame}`} alt={`Tayangan ${name}`} /> : <div className="live-grid-message">
+      {failed ? <button className="live-grid-retry" aria-label={`Muat ulang ${name}`} title={`Tayangan gagal dimuat. Muat ulang ${name}.`} onClick={retry}><RefreshCw size={20} aria-hidden="true" /></button> : <span role="status" aria-label={`Menghubungkan ke ${name}`}><RefreshCw className="live-grid-spinner" size={20} aria-hidden="true" /></span>}
     </div>}
   </div>
+}
+
+function useCameraGridStream(query: string) {
+  const [frames, setFrames] = useState<Record<string, string | false>>({})
+  const [offline, setOffline] = useState(false)
+  const [attempt, setAttempt] = useState(0)
+  useEffect(() => {
+    setFrames({})
+    setOffline(false)
+    if (!query) return
+    const stream = new EventSource(`${API}/api/camera-grid/stream?${query}`)
+    stream.onopen = () => setOffline(false)
+    stream.onerror = () => { setFrames({}); setOffline(true) }
+    stream.addEventListener('frame', (event: MessageEvent<string>) => {
+      const separator = event.data.indexOf(':')
+      const slug = event.data.slice(0, separator)
+      const jpeg = event.data.slice(separator + 1)
+      setFrames(current => ({ ...current, [slug]: jpeg }))
+    })
+    stream.addEventListener('camera-error', (event: MessageEvent<string>) => {
+      setFrames(current => ({ ...current, [event.data]: false }))
+    })
+    return () => stream.close()
+  }, [query, attempt])
+  return { frames, offline, retry: () => setAttempt(value => value + 1) }
 }
 
 function MonitoringLiveGrid({ catalog, snapshot, activeBatchId }: { catalog: CameraInfo[]; snapshot: MonitoringSnapshot; activeBatchId: string | null }) {
@@ -554,10 +616,12 @@ function MonitoringLiveGrid({ catalog, snapshot, activeBatchId }: { catalog: Cam
     const camera = catalog.find(item => item.slug === row.slug)
     return { slug: row.slug, source: row.source, name: camera?.name ?? row.slug.replaceAll('-', ' ') }
   }) : waitingForSession ? [] : catalog.filter(camera => camera.available)
+  const query = new URLSearchParams(cameras.map(camera => ['camera', `${camera.slug}:${camera.source}`])).toString()
+  const { frames, offline, retry } = useCameraGridStream(query)
   const columns = Math.max(1, Math.min(cameras.length, Math.ceil(Math.sqrt(cameras.length * (size.width || 600) / (size.height || 400) / (16 / 9)))))
   return <div className="monitor-live-surface" ref={surface}>
     {cameras.length ? <ul className="monitor-live-grid" aria-label="Tayangan CCTV langsung" style={{ gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))`, gridTemplateRows: `repeat(${Math.ceil(cameras.length / columns)}, minmax(0, 1fr))` }}>{cameras.map(camera => <li key={camera.slug} title={camera.name}>
-      <LiveGridFeed key={camera.source} slug={camera.slug} source={camera.source} name={camera.name} />
+      <LiveGridFeed frame={frames[camera.slug] || undefined} failed={offline || frames[camera.slug] === false} name={camera.name} retry={retry} />
     </li>)}</ul> : <div className="monitor-visual-empty" role="status" aria-label={sessionError && otherBatchId ? 'Data sesi aktif gagal dimuat. Mencoba lagi.' : waitingForSession ? 'Memuat kamera peserta sesi aktif' : 'Belum ada kamera tersedia'}><Camera aria-hidden="true" /></div>}
   </div>
 }
@@ -862,7 +926,7 @@ function App() {
       <section className="camera-modal" role="dialog" aria-modal="true" aria-label={`Live ${selected.name}`}>
         <header className="modal-heading"><div><span className="section-label">Koridor {selected.approach}</span><h2>{selected.name}</h2><p>{selected.entry_direction}</p></div><button className="modal-close" aria-label="Tutup live camera" onClick={closeCamera}><X size={19} /></button></header>
         <div className="modal-content"><div className="modal-video-column">
-          <div className="modal-video"><Player key={`${selected.slug}:${stats?.source ?? selected.source}`} camera={selected} stats={stats} /></div>
+          <div className="modal-video"><Player key={`${selected.slug}:${stats?.source ?? selected.source}`} camera={selected} stats={stats} onAreaSaved={(region, source) => setStats(current => current?.source === source ? { ...current, saved_region: region, region: current.recording_active ? current.region : region } : current)} /></div>
           <div className="modal-video-controls">
             {selected.lat !== null && selected.lng !== null && <a className="map-link" href={`https://maps.google.com/?q=${selected.lat},${selected.lng}`} target="_blank" rel="noreferrer">Buka lokasi <ArrowUpRight size={14} /></a>}
           </div>
@@ -870,9 +934,9 @@ function App() {
         </div>
           <aside className="modal-stats" aria-label="Deteksi saat ini">
             <div className="modal-stat-heading"><span className="section-label">Kendaraan searah</span><strong>{stats?.status === 'live' && stats.count_direction ? VEHICLE_CLASSES.reduce((sum, name) => sum + (stats.visible_counts[name] ?? 0), 0) : '–'}</strong><small>{stats?.status === 'live' ? stats.count_direction ? `${COUNT_DIRECTIONS[stats.count_direction]} · pada frame terakhir` : 'Arah hitung belum tersedia untuk sumber ini.' : stats?.status === 'error' ? stats.error || 'Sumber terganggu' : 'Menunggu frame kamera'}</small></div>
-            {stats?.status === 'live' && !stats.count_direction && <button className="button secondary-button" onClick={() => { closeCamera(); setPage('config') }}>Buka Config</button>}
             <p className="inline-hint">{!stats?.region ? 'Atur area deteksi untuk menampilkan hasil.' : 'Kotak abu-abu: objek di dalam area. Kotak hijau: kendaraan searah yang masuk hitungan.'}</p>
             <dl className="object-counts">{VEHICLE_CLASSES.map((name, index) => <div key={name}><dt>{CLASS_LABELS[index]}</dt><dd>{stats?.status === 'live' && stats.count_direction ? stats.visible_counts[name] ?? 0 : '–'}</dd></div>)}</dl>
+            <CameraDirectionControl key={`${selected.slug}:${stats?.source ?? selected.source}`} slug={selected.slug} stats={stats} />
             {activeCctvSource && <a className="map-link" href={`https://${activeCctvSource.host}`} target="_blank" rel="noreferrer">{activeCctvSource.label}<ArrowUpRight size={14} /></a>}
           </aside>
         </div>

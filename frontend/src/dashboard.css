@@ -417,6 +417,21 @@ h1 { margin: 5px 0 6px; color: var(--ink); font-size: 25px; line-height: 1.2; le
 .object-counts div { display: flex; flex-direction: column; justify-content: space-between; gap: 6px; padding: 10px; border-radius: 9px; background: #392f29; }
 .object-counts dt { font-size: 12px; color: var(--muted); }
 .object-counts dd { margin: 0; font-weight: 700; font-size: 18px; }
+.camera-modal .modal-content { gap: clamp(12px, 2vw, 24px); }
+.camera-modal .modal-stats { padding: 14px; }
+.camera-modal .object-counts { margin-block: 10px; }
+.camera-area-editor { display: grid; gap: 6px; padding: 12px; background: #3d332d; }
+.camera-area-heading { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 12px; }
+.camera-area-heading h3, .camera-direction h3 { margin: 0; font-size: 15px; }
+.camera-area-heading span, .camera-area-editor p, .camera-direction p { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.5; }
+.camera-area-editor .modal-video-controls { display: flex; justify-content: flex-start; padding: 4px 0 0; }
+.camera-area-editor .modal-video-controls button { padding-inline: 12px; }
+.area-vertex text { fill: #312019; pointer-events: none; font-weight: 700; }
+.camera-direction { display: grid; gap: 6px; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
+.camera-direction-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+.camera-direction-grid button { min-height: 44px; padding: 4px; border-radius: 8px; background: #302722; color: var(--ink); font: inherit; font-size: 12px; }
+.camera-direction-grid button[aria-pressed=true] { background: #f6d6c9; color: #312019; font-weight: 700; }
+.camera-direction p.inline-error { color: #ff9188; }
 .session-dialog-list { padding-inline: clamp(16px,2.2vw,28px); }
 :is(.camera-modal,.session-dialog) :is(button,a):focus-visible { outline: 0; background: #ffdac9; color: #312019; text-decoration: underline; }
 @media (max-width: 700px) { .modal-content { grid-template-columns: minmax(0,1fr); } }

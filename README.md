@@ -132,7 +132,7 @@ Ambil nilai `data[0].attributes.stream_url` dari respons JSON. URL dan ketersedi
 
 - `GET /api/cameras` menampilkan semua koridor sesuai urutan `CAMERA_ROUTES` di `backend/main.py`, termasuk `road_type`, `camera_title` dan `available`.
 - `GET /api/cameras/{slug}` mengambil detail kamera, termasuk `stream_url`.
-- Frontend memutar `GET /api/cameras/{slug}/tracking.mjpeg` dengan `source` dari entri katalog untuk live tracking; video menampilkan kotak deteksi, kelas, confidence, dan ID objek.
+- Tayangan satu kamera memakai `GET /api/cameras/{slug}/tracking.mjpeg`. Grid **Pemantauan** memakai satu stream SSE (`GET /api/camera-grid/stream`) untuk mengirim frame semua kamera, agar tidak menghabiskan koneksi HTTP/1.1 per kamera.
 - `GET /api/cameras/{slug}/stats` mengembalikan jumlah objek terlihat di seluruh gambar, total sesi terakhir, dan status worker.
 - `PUT /api/cameras/{slug}/region?source=jogjakota` menyimpan poligon area deteksi per ruas dan sumber kamera. Tombol **Atur area deteksi** tersedia di tayangan kamera.
 - Halaman **Pemantauan** memulai perekaman setelah semua kamera yang tersedia memiliki arah hitung dan area deteksi. Jika ada yang belum siap, peringatan menyebutkan nama ruasnya.
