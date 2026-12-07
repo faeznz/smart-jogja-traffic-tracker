@@ -1,6 +1,7 @@
 __pycache__/
 *.py[cod]
 .venv/
+.venv-py39/
 node_modules/
 dist/
 .DS_Store
