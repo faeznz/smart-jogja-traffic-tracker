@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
-import { Activity, AlertCircle, ArrowUpRight, ArrowUp, Camera, ChevronLeft, ChevronRight, LayoutGrid, Map as MapIcon, Maximize, Minimize, Pause, Play, RefreshCw, Search, Settings, Trash2, X } from 'lucide-react'
+import { Activity, AlertCircle, ArrowUpRight, ArrowUp, Camera, ChevronRight, LayoutGrid, Map as MapIcon, Maximize, Minimize, Play, RefreshCw, Search, Settings, Trash2, X } from 'lucide-react'
+import { getCameraThumbnail } from './cameraThumbnails'
 import L from 'leaflet'
 import 'leaflet/dist/leaflet.css'
 
@@ -17,6 +18,7 @@ type AnalysisRoad = { slug: string; name: string } & (
   | { status: 'evaluated'; dj: number; smp_hour: number; capacity_smp_hour: number; potential_congestion: boolean; nearby_alternative?: { road_slug: string; road_name: string; dj: number; distance_m: number } | null }
 )
 type TrafficAnalysis = { roads: AnalysisRoad[]; minimum_active_seconds: number }
+type SystemResources = { cpu_percent: number; ram_percent: number; gpu_percent: number | null; inference_mode: 'cpu' | 'gpu'; database_location: 'local' | 'cloud' }
 
 const API = ''
 const DIRECTIONS = ['Utara', 'Timur', 'Selatan', 'Barat']
@@ -29,6 +31,45 @@ const CCTV_SOURCES = {
 const dateWib = (value: string) => new Intl.DateTimeFormat('id-ID', { weekday: 'long', day: '2-digit', month: 'long', year: 'numeric', timeZone: 'Asia/Jakarta' }).format(new Date(value))
 const timeWib = (value: string) => new Intl.DateTimeFormat('id-ID', { hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Jakarta' }).format(new Date(value))
 const durationLabel = (seconds: number) => `${Math.floor(seconds / 60)}m ${seconds % 60}s`
+
+function ResourceStatus() {
+  const [resources, setResources] = useState<SystemResources | null>(null)
+  useEffect(() => {
+    const controller = new AbortController()
+    let pending = false
+    const refresh = async () => {
+      if (document.hidden || pending) return
+      pending = true
+      try {
+        const response = await fetch(`${API}/api/system/resources`, { signal: controller.signal })
+        if (!response.ok) throw new Error('Status perangkat tidak tersedia')
+        const data: SystemResources = await response.json()
+        if (!controller.signal.aborted) setResources(data)
+      } catch {
+        if (!controller.signal.aborted) setResources(null)
+      } finally {
+        pending = false
+      }
+    }
+    void refresh()
+    const timer = window.setInterval(refresh, 5000)
+    document.addEventListener('visibilitychange', refresh)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', refresh)
+      controller.abort()
+    }
+  }, [])
+
+  const percent = (value: number | null | undefined) => value == null ? '—' : `${Math.round(value)}%`
+  return <div className="resource-status" role="group" aria-label="Penggunaan sumber daya backend">
+    <span title="Penggunaan CPU perangkat backend">CPU<strong>{percent(resources?.cpu_percent)}</strong></span>
+    <span title="Penggunaan RAM perangkat backend">RAM<strong>{percent(resources?.ram_percent)}</strong></span>
+    <span title="Penggunaan tertinggi dari GPU NVIDIA yang terbaca">GPU<strong>{percent(resources?.gpu_percent)}</strong></span>
+    <span className={`resource-mode${resources?.inference_mode === 'gpu' ? ' is-gpu' : ''}`} title="Mode inferensi YOLO">Mode<strong>{resources?.inference_mode.toUpperCase() ?? '—'}</strong></span>
+    <span title="Lokasi database yang digunakan backend">DB<strong>{resources?.database_location === 'cloud' ? 'Cloud' : resources?.database_location === 'local' ? 'Lokal' : '—'}</strong></span>
+  </div>
+}
 
 function SessionSketch({ cameras, catalog, roads }: { cameras: MonitoringCamera[]; catalog: CameraInfo[]; roads: AnalysisRoad[] }) {
   const [surface, size] = useSurfaceSize<HTMLDivElement>()
@@ -472,26 +513,46 @@ function Player({ camera, stats, onAreaSaved }: { camera: CameraInfo; stats: Cam
   </>
 }
 
-function CameraTile({ camera, active, featured = false, onClick }: { camera: CameraInfo; active: boolean; featured?: boolean; onClick: () => void }) {
-  const [version, setVersion] = useState(Date.now())
-  const [failed, setFailed] = useState(false)
+function CameraPreview({ camera }: { camera: CameraInfo }) {
+  const preview = useRef<HTMLSpanElement>(null)
+  const [image, setImage] = useState<string | null>()
   const [loaded, setLoaded] = useState(false)
-  const source = CCTV_SOURCES[camera.source]
+  const url = `${API}/api/cameras/${encodeURIComponent(camera.slug)}/snapshot.jpg?source=${camera.source}`
   useEffect(() => {
-    if (!active || !camera.available) return
-    const timer = window.setInterval(() => {
-      setFailed(false)
-      setVersion(Date.now())
-    }, 15000)
-    return () => window.clearInterval(timer)
-  }, [active, camera.available])
+    if (!camera.available || !preview.current) return
+    let mounted = true
+    const load = () => {
+      void getCameraThumbnail(url).then(
+        src => { if (mounted) setImage(src) },
+        () => { if (mounted) setImage(null) },
+      )
+    }
+    if (typeof IntersectionObserver === 'undefined') {
+      load()
+      return () => { mounted = false }
+    }
+    const observer = new IntersectionObserver(entries => {
+      if (mounted && entries.some(entry => entry.isIntersecting)) {
+        observer.disconnect()
+        load()
+      }
+    }, { rootMargin: '200px' })
+    observer.observe(preview.current)
+    return () => { mounted = false; observer.disconnect() }
+  }, [camera.available, url])
 
+  return <span ref={preview} className="tile-preview">
+    {camera.available && image ? <img src={image} alt={`Cuplikan CCTV ${camera.name}`} onLoad={() => setLoaded(true)} onError={() => { setImage(null); setLoaded(false) }} /> :
+      <span className="tile-placeholder"><Camera size={27} />{!camera.available ? <small>CCTV belum tersedia</small> : image === null ? <small>Cuplikan gagal dimuat</small> : null}</span>}
+    {camera.available && <span className="tile-play"><Play size={18} fill="currentColor" /></span>}
+    <span className={`tile-live ${loaded ? '' : 'is-offline'}`}>{loaded ? 'Cuplikan' : !camera.available ? 'Belum tersedia' : image === null ? 'Gangguan' : 'Menunggu gambar'}</span>
+  </span>
+}
+
+function CameraTile({ camera, featured = false, onClick }: { camera: CameraInfo; featured?: boolean; onClick: () => void }) {
+  const source = CCTV_SOURCES[camera.source]
   return <button className={`camera-tile${featured ? ' featured-camera' : ''}`} disabled={!camera.available} onClick={onClick} aria-label={camera.available ? `Buka live ${camera.name}` : `${camera.name}: ${camera.entry_direction}`}>
-    <span className="tile-preview">
-      {camera.available && !failed ? <img src={`${API}/api/cameras/${encodeURIComponent(camera.slug)}/snapshot.jpg?source=${camera.source}&v=${version}`} alt={`Cuplikan CCTV ${camera.name}`} loading="lazy" onLoad={() => setLoaded(true)} onError={() => { setFailed(true); setLoaded(false) }} /> : <span className="tile-placeholder"><Camera size={27} /><small>{camera.available ? 'Cuplikan gagal dimuat' : 'CCTV belum tersedia'}</small></span>}
-      {camera.available && <span className="tile-play"><Play size={18} fill="currentColor" /></span>}
-      <span className={`tile-live ${loaded ? '' : 'is-offline'}`}>{loaded ? 'Cuplikan' : !camera.available ? 'Belum tersedia' : failed ? 'Gangguan' : 'Menunggu gambar'}</span>
-    </span>
+    <CameraPreview key={`${camera.slug}:${camera.source}:${camera.available}`} camera={camera} />
     <span className="tile-caption"><span>{featured && <small>Koridor {camera.approach.toLowerCase()}</small>}<strong>{camera.name}</strong><small>{camera.entry_direction}</small></span></span>
     {featured ? <span className="watch-camera"><Play size={14} fill="currentColor" /> Buka kamera</span> : <span className="tile-tags"><span>{camera.approach}</span>{camera.available && <span>{source.label}</span>}</span>}
   </button>
@@ -499,27 +560,22 @@ function CameraTile({ camera, active, featured = false, onClick }: { camera: Cam
 
 function CameraSlider({ cameras, active, onOpen }: { cameras: CameraInfo[]; active: boolean; onOpen: (c: CameraInfo) => void }) {
   const [index, setIndex] = useState(0)
-  const [paused, setPaused] = useState(() => window.matchMedia('(prefers-reduced-motion: reduce)').matches)
+  const [reduceMotion] = useState(() => window.matchMedia('(prefers-reduced-motion: reduce)').matches)
   const [focused, setFocused] = useState(false)
   const count = cameras.length
   useEffect(() => {
-    if (!active || paused || focused || count < 2) return
+    if (!active || reduceMotion || focused || count < 2) return
     const timer = window.setInterval(() => {
       if (!document.hidden) setIndex(i => (i + 1) % count)
     }, 10000)
     return () => window.clearInterval(timer)
-  }, [active, paused, focused, count])
+  }, [active, reduceMotion, focused, count])
   const camera = cameras[index % count]
   return <section className="camera-slider" aria-label="Cuplikan kamera">
     <div onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}>
-      <CameraTile key={camera.slug} camera={camera} featured active={active} onClick={() => onOpen(camera)} />
+      <CameraTile key={camera.slug} camera={camera} featured onClick={() => onOpen(camera)} />
     </div>
-    {count > 1 && <div className="slide-controls">
-      <span>{index % count + 1} / {count}</span>
-      <button aria-label="Kamera sebelumnya" onClick={() => setIndex(i => (i + count - 1) % count)}><ChevronLeft size={17} /></button>
-      <button aria-label={paused ? 'Lanjutkan pergantian kamera' : 'Jeda pergantian kamera'} onClick={() => setPaused(value => !value)}>{paused ? <Play size={15} /> : <Pause size={15} />}</button>
-      <button aria-label="Kamera berikutnya" onClick={() => setIndex(i => (i + 1) % count)}><ChevronRight size={17} /></button>
-    </div>}
+    <span className="slide-counter" aria-label={`Kamera ${index % count + 1} dari ${count}`}>{index % count + 1}/{count}</span>
   </section>
 }
 
@@ -841,14 +897,17 @@ function App() {
           <button className={page === 'monitoring' ? 'nav-active' : ''} aria-current={page === 'monitoring' ? 'page' : undefined} onClick={() => { closeCamera(); setPage('monitoring') }}><Activity size={17} /><span>Pemantauan</span>{monitoring.active && <b className="nav-live-dot" />}</button>
           <button className={page === 'config' ? 'nav-active' : ''} aria-current={page === 'config' ? 'page' : undefined} onClick={() => { closeCamera(); setPage('config') }}><Settings className="config-icon" size={17} aria-hidden="true" /><span>Config</span></button>
         </nav>
-        <label className="top-search"><Search size={17} /><input type="search" value={search} onChange={event => { setPage('live'); setSearch(event.target.value) }} placeholder="Cari jalan atau simpang" aria-label="Cari jalan atau simpang" /></label>
+        <ResourceStatus />
       </header>
 
       <main className={`main-screen show-${page}`}>
-      {page === 'live' && <section className="live-page">
+      {page === 'live' && <section className="live-page" aria-label="Katalog kamera">
         <div className="gallery-toolbar">
-          <div className="camera-library-heading"><h1>Kamera koridor</h1><button className="icon-button" aria-label="Segarkan daftar kamera" onClick={loadCameras} disabled={loading}><RefreshCw size={16} className={loading ? 'spin' : ''} /></button></div>
           <div className="camera-filters" role="group" aria-label="Filter arah koridor">{['Semua koridor', ...DIRECTIONS].map((name, i) => <button key={name} aria-pressed={direction === name} onClick={() => setDirection(name)}><span>{i ? <ArrowUp size={24} style={{transform: `rotate(${BEARINGS[i - 1]}deg)`}} /> : <LayoutGrid size={22} />}</span>{i ? name : 'Semua'}</button>)}</div>
+          <div className="gallery-actions">
+            <label className="camera-search"><Search size={17} aria-hidden="true" /><input type="search" value={search} onChange={event => setSearch(event.target.value)} placeholder="Cari jalan atau simpang" aria-label="Cari jalan atau simpang" /></label>
+            <button className="icon-button" aria-label="Segarkan daftar kamera" onClick={loadCameras} disabled={loading}><RefreshCw size={16} className={loading ? 'spin' : ''} /></button>
+          </div>
         </div>
         {loading ? <div className="grid-message" role="status">Memuat katalog CCTV…</div> : error ? <div className="grid-message error" role="alert"><AlertCircle size={18} />{error}. Coba segarkan daftar.</div> : !filtered.length ? <div className="grid-message">Tidak ada kamera yang cocok. Coba nama lain atau pilih Semua.</div> : <>
           <div className={availableCameras.length ? 'spotlight-row' : ''}>
@@ -857,7 +916,7 @@ function App() {
           </div>
           {DIRECTIONS.map(name => {
             const group = filtered.filter(camera => camera.approach === name)
-            return group.length > 0 && <section key={name} className="gallery"><div className="shelf-heading"><h2>Koridor {name}</h2></div><div className="camera-grid">{group.map(camera => <CameraTile key={camera.slug} camera={camera} active={!selected} onClick={() => openCamera(camera)} />)}</div></section>
+            return group.length > 0 && <section key={name} className="gallery"><div className="shelf-heading"><h2>Koridor {name}</h2></div><div className="camera-grid">{group.map(camera => <CameraTile key={camera.slug} camera={camera} onClick={() => openCamera(camera)} />)}</div></section>
           })}
         </>}
       </section>}

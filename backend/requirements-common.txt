@@ -1,0 +1,8 @@
+fastapi>=0.115,<1
+httpx>=0.27,<1
+nvidia-ml-py>=12,<14
+numpy>=1.23
+opencv-python-headless>=4.10,<5
+psutil>=5.9,<8
+psycopg[binary,pool]>=3.2,<4
+uvicorn[standard]>=0.30,<1

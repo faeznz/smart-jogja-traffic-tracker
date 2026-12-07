@@ -2,7 +2,12 @@ name: Publish Arus Jogja image
 
 on:
   push:
-    tags: ['**']
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: publish-arus-jogja-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -10,7 +15,7 @@ permissions:
 
 jobs:
   publish:
-    if: ${{ !github.event.deleted }}
+    if: ${{ github.ref == 'refs/heads/main' && !github.event.deleted }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -27,8 +32,7 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ghcr.io/${{ github.repository }}
-          tags: type=ref,event=tag
-          flavor: latest=false
+          tags: type=raw,value=latest
       - uses: docker/build-push-action@v6
         with:
           context: .

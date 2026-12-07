@@ -3,18 +3,28 @@ WORKDIR /ui
 COPY frontend/package*.json ./
 RUN npm ci
 COPY frontend/ ./
-RUN npm run build
+RUN npm test && npm run build
 
 FROM python:3.11-slim-bookworm
+ARG TARGETARCH
 WORKDIR /app
 ENV PYTHONUNBUFFERED=1 TRAFFIC_DB_PATH=/data/traffic.sqlite3
 RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 && rm -rf /var/lib/apt/lists/*
-COPY backend/requirements.txt backend/requirements.txt
-RUN pip install --no-cache-dir -r backend/requirements.txt
-COPY backend/main.py backend/check.py backend/traffic_analysis.py backend/
+COPY backend/requirements*.txt backend/
+RUN if [ "$TARGETARCH" = "amd64" ]; then \
+        pip install --no-cache-dir -r backend/requirements-nvidia.txt; \
+    else \
+        pip install --no-cache-dir -r backend/requirements.txt; \
+    fi
+COPY backend/main.py backend/check.py backend/storage.py backend/migrate_settings.py backend/system_resources.py backend/traffic_analysis.py backend/
 COPY backend/models/indotraffic_yolo26n.onnx backend/models/
+COPY --chmod=0644 backend/certs/arus-jogja-postgres.crt /run/secrets/postgres_ca
 COPY --from=frontend /ui/dist frontend/dist
-RUN python -m backend.check && python -c "from backend.main import MODEL_PATH, ort; ort.InferenceSession(str(MODEL_PATH), providers=['CPUExecutionProvider'])"
+RUN python -m backend.check && \
+    python -c "from backend.main import create_inference_session; create_inference_session()" && \
+    if [ "$TARGETARCH" = "amd64" ]; then \
+        python -c "from backend.main import ort; assert 'CUDAExecutionProvider' in ort.get_available_providers()"; \
+    fi
 RUN useradd --system --uid 10001 arus && install -d -o arus /data
 USER arus
 EXPOSE 8000

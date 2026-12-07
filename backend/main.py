@@ -5,10 +5,9 @@ import logging
 import math
 import os
 import re
-import sqlite3
 import threading
 from uuid import uuid4
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from time import monotonic
@@ -25,6 +24,8 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
+from backend.storage import connect, create_schema, database_location, lock_postgres_schema, postgres_dsn, postgres_pool
+from backend.system_resources import SystemResources
 from backend.traffic_analysis import DIRECTIONS, DJ_LIMIT, Calibration, Direction, Road, TrafficConfig, camera_coordinates, nearby_alternative, road_metrics
 
 BASE_URL = "https://cctv.jogjaprov.go.id"
@@ -74,6 +75,38 @@ PROVINCIAL_POINTS = {
 }
 
 
+def create_inference_session():
+    cpu = "CPUExecutionProvider"
+    cuda = "CUDAExecutionProvider"
+    device = os.environ.get("TRAFFIC_INFERENCE_DEVICE", "auto").strip().lower()
+    if device not in ("auto", "cuda", "cpu"):
+        raise ValueError("TRAFFIC_INFERENCE_DEVICE harus auto, cuda, atau cpu.")
+    if device != "cpu" and cuda in ort.get_available_providers():
+        preload = getattr(ort, "preload_dlls", None)
+        if preload is not None:
+            try:
+                # ONNX Runtime's NVIDIA wheels provide CUDA/cuDNN in site-packages.
+                preload(directory="")
+            except (OSError, RuntimeError, ImportError) as exc:
+                logger.warning("Gagal memuat library CUDA dari paket NVIDIA: %s", exc)
+        try:
+            session = ort.InferenceSession(str(MODEL_PATH), providers=[cuda, cpu])
+        except Exception as exc:
+            logger.warning("Inisialisasi CUDA gagal; mencoba CPU: %s", exc)
+        else:
+            # ONNX Runtime can return a CPU session instead of raising.
+            if cuda in session.get_providers():
+                logger.info("Provider inferensi ONNX: %s", cuda)
+            else:
+                logger.warning("Provider CUDA tidak aktif; inferensi memakai %s", cpu)
+            return session
+    elif device == "cuda":
+        logger.warning("Provider CUDA tidak tersedia di runtime ini; inferensi memakai %s", cpu)
+    session = ort.InferenceSession(str(MODEL_PATH), providers=[cpu])
+    logger.info("Provider inferensi ONNX: %s", cpu)
+    return session
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     new_tracker()
@@ -89,18 +122,27 @@ async def lifespan(app: FastAPI):
     app.state.workers_lock = asyncio.Lock()
     app.state.monitoring_lock = asyncio.Lock()
     app.state.monitoring_watchdogs = {}
-    app.state.model = ort.InferenceSession(str(MODEL_PATH), providers=["CPUExecutionProvider"])
-    app.state.model_input = app.state.model.get_inputs()[0].name
-    app.state.inference_lock = threading.Lock()
-    initialize_database()
-    yield
-    tasks = [worker.task for worker in app.state.workers.values() if worker.task and not worker.task.done()]
-    tasks.extend(task for task in app.state.monitoring_watchdogs.values() if not task.done())
-    for task in tasks:
-        task.cancel()
-    if tasks:
-        await asyncio.gather(*tasks, return_exceptions=True)
-    await app.state.client.aclose()
+    try:
+        app.state.model = create_inference_session()
+        app.state.model_input = app.state.model.get_inputs()[0].name
+        app.state.inference_lock = threading.Lock()
+        initialize_database()
+        with postgres_pool(postgres_dsn()) as pool:
+            app.state.database_pool = pool
+            app.state.system_resources = SystemResources()
+            try:
+                yield
+            finally:
+                tasks = [worker.task for worker in app.state.workers.values() if worker.task and not worker.task.done()]
+                tasks.extend(task for task in app.state.monitoring_watchdogs.values() if not task.done())
+                for task in tasks:
+                    task.cancel()
+                if tasks:
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                app.state.system_resources.close()
+                app.state.database_pool = None
+    finally:
+        await app.state.client.aclose()
 
 
 app = FastAPI(
@@ -114,84 +156,32 @@ app = FastAPI(
 WEB_ROOT = Path(__file__).resolve().parent.parent / "frontend" / "dist"
 
 
-@contextmanager
+@app.get("/api/system/resources")
+def system_resource_status(response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    providers = app.state.model.get_providers()
+    return {
+        **app.state.system_resources.sample(),
+        "inference_mode": "gpu" if "CUDAExecutionProvider" in providers else "cpu",
+        "database_location": database_location(postgres_dsn()),
+    }
+
+
 def database():
-    connection = sqlite3.connect(DB_PATH, timeout=5)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA foreign_keys=ON")
-    try:
-        yield connection
-        connection.commit()
-    except Exception:
-        connection.rollback()
-        raise
-    finally:
-        connection.close()
+    dsn = postgres_dsn()
+    pool = getattr(app.state, "database_pool", None) if dsn else None
+    return connect(DB_PATH, dsn, pool)
 
 
 def initialize_database():
-    with database() as connection:
-        connection.executescript("""
-            CREATE TABLE IF NOT EXISTS camera_regions (
-                slug TEXT NOT NULL,
-                source TEXT NOT NULL,
-                x REAL NOT NULL,
-                y REAL NOT NULL,
-                width REAL NOT NULL,
-                height REAL NOT NULL,
-                PRIMARY KEY (slug, source)
-            );
-            CREATE TABLE IF NOT EXISTS recording_sessions (
-                id INTEGER PRIMARY KEY,
-                slug TEXT NOT NULL,
-                source TEXT NOT NULL,
-                started_at TEXT NOT NULL,
-                stopped_at TEXT,
-                status TEXT NOT NULL,
-                batch_id TEXT
-            );
-            CREATE TABLE IF NOT EXISTS monitoring_batches (
-                batch_id TEXT PRIMARY KEY,
-                requested_at TEXT NOT NULL,
-                started_at TEXT,
-                stopped_at TEXT,
-                status TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS traffic_settings (
-                id INTEGER PRIMARY KEY CHECK(id=1),
-                config TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS monitoring_pauses (
-                id INTEGER PRIMARY KEY,
-                batch_id TEXT NOT NULL REFERENCES monitoring_batches(batch_id),
-                paused_at TEXT NOT NULL,
-                resumed_at TEXT
-            );
-            CREATE TABLE IF NOT EXISTS crossings (
-                id INTEGER PRIMARY KEY,
-                session_id INTEGER NOT NULL REFERENCES recording_sessions(id),
-                track_id INTEGER NOT NULL,
-                class_name TEXT NOT NULL,
-                direction TEXT NOT NULL,
-                crossed_at TEXT NOT NULL,
-                UNIQUE (session_id, track_id)
-            );
-        """)
-        if 'points_json' not in {r['name'] for r in connection.execute('PRAGMA table_info(camera_regions)')}:
-            connection.execute('ALTER TABLE camera_regions ADD COLUMN points_json TEXT')
-        columns = {row["name"] for row in connection.execute("PRAGMA table_info(recording_sessions)")}
-        if "batch_id" not in columns:
-            connection.execute("ALTER TABLE recording_sessions ADD COLUMN batch_id TEXT")
-        if 'analysis_roi' not in columns:
-            connection.execute('ALTER TABLE recording_sessions ADD COLUMN analysis_roi TEXT')
-        if 'count_direction' not in columns:
-            connection.execute('ALTER TABLE recording_sessions ADD COLUMN count_direction TEXT')
-        if 'count_method' not in {row['name'] for row in connection.execute('PRAGMA table_info(monitoring_batches)')}:
-            connection.execute("ALTER TABLE monitoring_batches ADD COLUMN count_method TEXT NOT NULL DEFAULT 'area'")
-        if 'analysis_config' not in {row['name'] for row in connection.execute('PRAGMA table_info(monitoring_batches)')}:
-            connection.execute('ALTER TABLE monitoring_batches ADD COLUMN analysis_config TEXT')
-        if 'camera_locations' not in {row['name'] for row in connection.execute('PRAGMA table_info(monitoring_batches)')}:
-            connection.execute('ALTER TABLE monitoring_batches ADD COLUMN camera_locations TEXT')
+    dsn = postgres_dsn()
+    with connect(DB_PATH, dsn) as connection:
+        if dsn:
+            # Serialize schema creation with the settings importer.
+            lock_postgres_schema(connection)
+        else:
+            connection.execute("BEGIN IMMEDIATE")
+        create_schema(connection, bool(dsn))
         if not connection.execute('SELECT 1 FROM traffic_settings WHERE id=1').fetchone():
             path = os.environ.get('TRAFFIC_ANALYSIS_CONFIG')
             config = TrafficConfig.model_validate_json(Path(path).read_text(encoding='utf-8')) if path else TrafficConfig()
@@ -202,11 +192,12 @@ def initialize_database():
                     validate_polygon({'points': road.model_dump()['roi']})
             connection.execute('INSERT INTO traffic_settings(id,config) VALUES(1,?)', (config.model_dump_json(),))
         connection.execute(
-            "INSERT OR IGNORE INTO monitoring_batches(batch_id,requested_at,started_at,stopped_at,status) "
+            "INSERT INTO monitoring_batches(batch_id,requested_at,started_at,stopped_at,status) "
             "SELECT batch_id,MIN(started_at),MIN(started_at),MAX(stopped_at), "
             "CASE WHEN SUM(CASE WHEN status='recording' THEN 1 ELSE 0 END)>0 THEN 'recording' "
             "WHEN SUM(CASE WHEN status IN ('interrupted','source_changed') THEN 1 ELSE 0 END)>0 THEN 'interrupted' "
-            "ELSE 'stopped' END FROM recording_sessions WHERE batch_id IS NOT NULL GROUP BY batch_id"
+            "ELSE 'stopped' END FROM recording_sessions WHERE batch_id IS NOT NULL GROUP BY batch_id "
+            "ON CONFLICT(batch_id) DO NOTHING"
         )
         now = datetime.now(timezone.utc).isoformat()
         connection.execute(
@@ -247,14 +238,16 @@ def get_region(slug: str, source: str) -> dict:
         return saved_region(connection, slug, source) or DEFAULT_REGION.copy()
 
 
-def load_traffic_config(connection) -> TrafficConfig:
-    return TrafficConfig.model_validate_json(connection.execute('SELECT config FROM traffic_settings WHERE id=1').fetchone()['config'])
+def load_traffic_config(connection, for_update=False) -> TrafficConfig:
+    query = 'SELECT config FROM traffic_settings WHERE id=1'
+    if for_update and postgres_dsn():
+        query += ' FOR UPDATE'
+    return TrafficConfig.model_validate_json(connection.execute(query).fetchone()['config'])
 
 
 def save_region(slug: str, source: str, region: dict):
     xs, ys = zip(*((p['x'], p['y']) for p in region['points']))
     with database() as connection:
-        connection.execute('BEGIN IMMEDIATE')
         connection.execute(
             "INSERT INTO camera_regions(slug,source,x,y,width,height,points_json) VALUES(?,?,?,?,?,?,?) "
             "ON CONFLICT(slug,source) DO UPDATE SET x=excluded.x,y=excluded.y,"
@@ -265,12 +258,12 @@ def save_region(slug: str, source: str, region: dict):
 
 def start_recording_row(slug: str, source: str, batch_id: Optional[str] = None, status: str = "recording", direction: Optional[str] = None, region: Optional[dict] = None) -> int:
     with database() as connection:
-        connection.execute('BEGIN IMMEDIATE')
+        returning = ' RETURNING id' if postgres_dsn() else ''
         cursor = connection.execute(
-            "INSERT INTO recording_sessions(slug,source,started_at,status,batch_id,count_direction,analysis_roi) VALUES(?,?,?,?,?,?,?)",
+            "INSERT INTO recording_sessions(slug,source,started_at,status,batch_id,count_direction,analysis_roi) VALUES(?,?,?,?,?,?,?)" + returning,
             (slug, source, datetime.now(timezone.utc).isoformat(), status, batch_id, direction, json.dumps(region['points']) if region else None),
         )
-        return cursor.lastrowid
+        return cursor.fetchone()['id'] if returning else cursor.lastrowid
 
 
 def create_monitoring_batch(batch_id: str, config: Optional[TrafficConfig] = None, locations: Optional[dict] = None):
@@ -416,8 +409,8 @@ def update_recording_source(recording_id: int, source: str):
 def save_crossing(recording_id: int, track_id: int, class_name: str, direction: str) -> bool:
     with database() as connection:
         cursor = connection.execute(
-            "INSERT OR IGNORE INTO crossings(session_id,track_id,class_name,direction,crossed_at) "
-            "VALUES(?,?,?,?,?)",
+            "INSERT INTO crossings(session_id,track_id,class_name,direction,crossed_at) "
+            "VALUES(?,?,?,?,?) ON CONFLICT(session_id,track_id) DO NOTHING",
             (recording_id, track_id, class_name, direction, datetime.now(timezone.utc).isoformat()),
         )
         return cursor.rowcount == 1
@@ -726,6 +719,16 @@ def capture_frame(stream_url: str):
         cap.release()
 
 
+def encode_thumbnail(frame):
+    height, width = frame.shape[:2]
+    longest = max(height, width)
+    if longest > 960:
+        scale = 960 / longest
+        frame = cv2.resize(frame, (max(1, round(width * scale)), max(1, round(height * scale))),
+                           interpolation=cv2.INTER_AREA)
+    return cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 62])
+
+
 @app.get("/api/cameras/{slug}/snapshot.jpg")
 async def camera_snapshot(
     slug: str,
@@ -745,7 +748,7 @@ async def camera_snapshot(
         if cached and cached[0] > monotonic():
             return Response(cached[1], media_type="image/jpeg", headers={"Cache-Control": "no-store"})
         frame = await run_in_threadpool(capture_frame, detail["stream_url"])
-        ok, image = await run_in_threadpool(cv2.imencode, ".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 62])
+        ok, image = await run_in_threadpool(encode_thumbnail, frame)
         if not ok:
             raise HTTPException(502, "Thumbnail kamera tidak dapat dibuat")
         body = image.tobytes()
@@ -1568,8 +1571,9 @@ async def save_traffic_calibration(slug: str, calibration: Calibration):
         raise HTTPException(404, 'Ruas tidak ditemukan.')
     values = calibration.model_dump()
     with database() as connection:
-        connection.execute('BEGIN IMMEDIATE')
-        config = load_traffic_config(connection)
+        if not postgres_dsn():
+            connection.execute('BEGIN IMMEDIATE')
+        config = load_traffic_config(connection, for_update=True)
         road = Road(**values)
         config.roads[slug] = road
         connection.execute('UPDATE traffic_settings SET config=? WHERE id=1', (config.model_dump_json(),))
@@ -1592,8 +1596,9 @@ async def save_camera_direction(slug: str, update: CameraDirectionUpdate):
     if worker and worker.active and worker.source != update.source:
         raise HTTPException(409, 'Sumber kamera berubah. Tunggu tayangan terbaru sebelum menyimpan.')
     with database() as connection:
-        connection.execute('BEGIN IMMEDIATE')
-        config = load_traffic_config(connection)
+        if not postgres_dsn():
+            connection.execute('BEGIN IMMEDIATE')
+        config = load_traffic_config(connection, for_update=True)
         existing = config.roads.get(slug)
         if existing and existing.source != update.source and existing.capacity_smp_hour is not None:
             raise HTTPException(409, 'Parameter DJ tersimpan untuk sumber lain. Ubah sumber melalui Config.')

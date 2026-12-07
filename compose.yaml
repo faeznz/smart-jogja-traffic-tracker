@@ -1,0 +1,7 @@
+services:
+  app:
+    build: .
+    env_file:
+      - .env.postgres
+    ports:
+      - "127.0.0.1:${TRAFFIC_HTTP_PORT:-8000}:8000"

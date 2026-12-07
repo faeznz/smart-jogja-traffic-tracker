@@ -8,3 +8,4 @@ frontend/dist
 frontend/*.tsbuildinfo
 backend/models/*.pt
 **/.env*
+postgres-ca.crt

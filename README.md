@@ -31,18 +31,34 @@ Kamera mewakili simpang pada koridor; arah pandang kamera, terutama PTZ, bisa be
 
 ### Image rilis (Docker)
 
-Setelah workflow dan Dockerfile ada pada commit rilis, kirim tag untuk membangun dan menerbitkan image ke GitHub Container Registry. Push branch biasa tidak menjalankan workflow.
+Setiap push ke branch `main` membangun image `:latest` di GitHub Container Registry. Tag Git `v*` menandai versi source; kedua perintah di bawah tetap memakai image `:latest`. Docker otomatis memilih varian `linux/amd64` (CPU dan CUDA NVIDIA) atau `linux/arm64` (CPU).
+
+#### Tanpa CUDA (CPU)
 
 ```bash
-git tag v1.0.1
-git push origin v1.0.1
+docker run -d --pull=always --name arus-jogja \
+  -e TRAFFIC_INFERENCE_DEVICE=cpu \
+  -p 127.0.0.1:8000:8000 \
+  -v arus-data:/data \
+  ghcr.io/faeznz/smart-jogja-traffic-tracker:latest
 ```
 
-Setelah job **Publish Arus Jogja image** berhasil, satu tag di GHCR memuat varian `linux/amd64` dan `linux/arm64`. Docker memilih arsitektur saat image ditarik. Gunakan Docker Engine di Linux atau Docker Desktop di macOS (Intel/Apple Silicon) dan Windows (mode Linux containers, misalnya dengan WSL 2). Volume `/data` menyimpan riwayat dan area hitung saat container diganti.
+#### Dengan CUDA (GPU NVIDIA)
+
+Untuk host Linux x86-64, siapkan driver NVIDIA yang kompatibel dengan CUDA 12 dan NVIDIA Container Toolkit.
 
 ```bash
-docker run -d --name arus-jogja -p 8000:8000 -v arus-data:/data ghcr.io/faeznz/smart-jogja-traffic-tracker:v1.0.1
+docker run -d --pull=always --name arus-jogja \
+  --gpus all \
+  -e TRAFFIC_INFERENCE_DEVICE=cuda \
+  -p 127.0.0.1:8000:8000 \
+  -v arus-data:/data \
+  ghcr.io/faeznz/smart-jogja-traffic-tracker:latest
 ```
+
+Buka `http://localhost:8000`. Pilih salah satu perintah. Keduanya menyimpan SQLite di volume `arus-data`; untuk [memakai PostgreSQL Cloud](#postgresql-opsional), ganti `-v arus-data:/data` dengan `--env-file .env.postgres`.
+
+`TRAFFIC_INFERENCE_DEVICE` menerima `auto` (default), `cuda` (mencoba CUDA, lalu memakai CPU jika gagal), atau `cpu` (tidak mencoba CUDA). Variabel ini juga bisa ditaruh di `.env.postgres`, tetapi tidak menggantikan `--gpus all`. Untuk memastikan CUDA aktif, lihat indikator **Mode GPU** atau cari `Provider inferensi ONNX: CUDAExecutionProvider` di `docker logs arus-jogja`. CUDA hanya dipakai untuk inferensi YOLO, bukan decoding stream.
 
 ### 1. Siapkan kebutuhan
 
@@ -92,6 +108,59 @@ python run.py
 Buka `http://localhost:8000`. Frontend dan API berjalan pada origin/port yang sama; endpoint API diawali `/api` dan Swagger tersedia di `http://localhost:8000/api/docs`. `python run.py` membangun frontend terlebih dahulu, lalu menjalankan server.
 
 Untuk menjalankan ulang, aktifkan virtual environment dan jalankan `python run.py` dari root project. Hentikan server dengan `Ctrl+C`.
+
+### PostgreSQL (opsional)
+
+Set `TRAFFIC_DATABASE_URL` ke koneksi PostgreSQL sebelum menjalankan backend. Simpan kredensial di file env yang hanya dapat dibaca pengguna layanan; jangan commit ke Git. Untuk server jarak jauh, gunakan TLS dengan `sslmode=verify-full` dan sertifikat yang dipercaya (`sslrootcert`). Tanpa `TRAFFIC_DATABASE_URL`, backend tetap memakai SQLite (`TRAFFIC_DB_PATH` dapat mengubah lokasinya).
+
+#### Jalankan image GHCR dari perangkat lain
+
+Image menyertakan **sertifikat publik** PostgreSQL di `/run/secrets/postgres_ca`, tetapi tidak menyertakan password. Perangkat baru hanya perlu Docker dan `.env.postgres`. Ambil file ini lewat SSH jika perangkat punya akses admin, atau salin file tersebut lewat transfer privat dari perangkat yang sudah punya:
+
+```bash
+(umask 077; set -C; ssh ubuntu@43.133.154.211 'sudo -n cat /etc/arus-jogja/app-remote.env' > .env.postgres)
+```
+
+Contoh memakai PostgreSQL Cloud dengan CPU:
+
+```bash
+docker run -d --pull=always --name arus-jogja \
+  -e TRAFFIC_INFERENCE_DEVICE=cpu \
+  -p 127.0.0.1:8000:8000 \
+  --env-file .env.postgres \
+  ghcr.io/faeznz/smart-jogja-traffic-tracker:latest
+```
+
+Aplikasi di `http://localhost:8000` langsung memakai PostgreSQL di `43.133.154.211:55432`. Tidak perlu clone repo atau mount sertifikat. Jika sertifikat server diganti, perbarui `backend/certs/arus-jogja-postgres.crt`, terbitkan image baru, lalu buat ulang container dengan image itu.
+
+Panel di kanan atas menampilkan CPU, RAM, penggunaan tertinggi di antara GPU NVIDIA yang terlihat, mode inferensi aktif, dan lokasi database. Jika GPU tidak terdeteksi atau NVML tidak tersedia, penggunaan GPU ditampilkan sebagai `—`. Di Docker, NVML biasanya tersedia lewat kapabilitas NVIDIA `utility` bawaan.
+
+Label **DB Lokal** berarti SQLite atau PostgreSQL via loopback/Unix socket. PostgreSQL dengan alamat non-loopback ditampilkan sebagai **DB Cloud**. Jika topologi jaringan membuat label itu kurang tepat, set `TRAFFIC_DATABASE_LOCATION=local` atau `cloud` untuk koneksi PostgreSQL.
+
+#### Jalankan dari source
+
+Untuk Docker Compose, simpan `.env.postgres` di root project dan jalankan `docker compose up --build -d`. Jika port aplikasi sudah dipakai, jalankan `TRAFFIC_HTTP_PORT=8001 docker compose up --build -d`.
+
+Untuk menjalankan `python run.py` tanpa Docker, gunakan sertifikat yang sudah ada di repo:
+
+```bash
+connection=$(sed -n 's/^TRAFFIC_DATABASE_URL=//p' .env.postgres)
+export TRAFFIC_DATABASE_URL="${connection%%&sslrootcert=*}"
+export PGSSLROOTCERT="$PWD/backend/certs/arus-jogja-postgres.crt"
+python run.py
+```
+
+Jalankan hanya satu instance backend per database pemantauan. Startup backend menandai sesi yang masih aktif sebagai `interrupted`, jadi gunakan SQLite lokal atau database terpisah untuk dev jika aplikasi utama tetap berjalan.
+
+#### Salin konfigurasi dari SQLite
+
+Untuk menyalin konfigurasi kalibrasi dan area deteksi ke database PostgreSQL baru, jalankan ini **sebelum** startup pertama backend pada database tujuan:
+
+```bash
+python -m backend.migrate_settings backend/traffic.sqlite3
+```
+
+Perintah memakai `TRAFFIC_DATABASE_URL`, membuat tabel yang diperlukan, dan tidak mengubah SQLite. Perintah tidak menyalin riwayat pemantauan. Jika konfigurasi tujuan sudah sama, perintah bisa dijalankan lagi; jika berbeda, perintah berhenti tanpa menimpa data.
 
 ## Cara pengambilan stream CCTV
 
@@ -148,11 +217,11 @@ Pilih sumber dan arah pada tab **Config**, lalu buka tayangan kamera dan tandai 
 
 Live view menampilkan kotak di dalam area saja. Kendaraan yang cocok dengan arah hitung ditandai hijau dan masuk jumlah searah. Jika sesi pemantauan sedang berjalan, live view memakai area dan arah sesi itu.
 
-Sesi dan event lintasan disimpan di SQLite `backend/traffic.sqlite3` (diabaikan Git). Record berlanjut di backend saat browser ditutup dan berhenti hanya saat tombol **Stop semua** digunakan. Jika proses backend mati, sesi aktif ditandai `interrupted` saat startup berikutnya; histori yang sudah ditulis tetap tersimpan. Ini hitungan per lintasan kamera, bukan pengenalan kendaraan lintas kamera atau antar-sesi.
+Sesi dan event lintasan disimpan di database yang dipilih (default: SQLite `backend/traffic.sqlite3`, diabaikan Git). Record berlanjut di backend saat browser ditutup dan berhenti hanya saat tombol **Stop semua** digunakan. Jika proses backend mati, sesi aktif ditandai `interrupted` saat startup berikutnya; histori yang sudah ditulis tetap tersimpan. Ini hitungan per lintasan kamera, bukan pengenalan kendaraan lintas kamera atau antar-sesi.
 
 ID CCTV Pemkot berasal dari [katalog Kota Yogyakarta](https://cctv.jogjakota.go.id/home/getdata). ID tersebut dipisahkan dari slug jalan agar riwayat koridor tidak bergantung pada nama tampilan kamera.
 
-Backend menjalankan ONNX YOLO26n di `backend/models/indotraffic_yolo26n.onnx` dengan ONNX Runtime CPU. Checkpoint training ada di `backend/models/indotraffic_yolo26n.pt`. Model ini dilatih pada dataset IndoTraffic, jadi evaluasi dengan rekaman Jogja tetap diperlukan sebelum mengandalkan hasilnya untuk seluruh kamera.
+Backend menjalankan ONNX YOLO26n di `backend/models/indotraffic_yolo26n.onnx` dengan ONNX Runtime. Backend mencoba CUDA jika tersedia; jika tidak, inferensi berjalan di CPU. Checkpoint training ada di `backend/models/indotraffic_yolo26n.pt`. Model ini dilatih pada dataset IndoTraffic, jadi evaluasi dengan rekaman Jogja tetap diperlukan sebelum mengandalkan hasilnya untuk seluruh kamera.
 
 Contoh:
 
@@ -166,9 +235,9 @@ Untuk mengganti pilihan kamera, gunakan `slug` dari katalog pada `CAMERA_ROUTES`
 
 Pada halaman **Pemantauan**, lihat **Derajat kejenuhan ruas** saat sesi menghitung atau setelah sesi dihentikan. API pendukungnya `GET /api/monitoring/sessions/{batch_id}/analysis` dan tersedia di `/api/docs`. DJ merupakan estimasi berdasarkan rata-rata durasi aktif sesi; durasi jeda dikeluarkan. Sesi dijeda, sesi terlalu singkat, sesi lama tanpa catatan ROI, dan sampel yang tidak cocok dengan kalibrasi tidak diberi nilai DJ.
 
-Di **Config**, pilih ruas, sumber kamera, dan arah pada gambar. Untuk hitung kendaraan saja, parameter DJ boleh dikosongkan semua. Untuk menghitung DJ dan mencari rute, isi seluruh parameter DJ untuk cakupan arah dan lajur yang benar-benar terlihat di kamera. Pengaturan tersimpan di SQLite dan berlaku mulai sesi berikutnya tanpa restart. Sesi historis tidak dihitung ulang memakai konfigurasi baru.
+Di **Config**, pilih ruas, sumber kamera, dan arah pada gambar. Untuk hitung kendaraan saja, parameter DJ boleh dikosongkan semua. Untuk menghitung DJ dan mencari rute, isi seluruh parameter DJ untuk cakupan arah dan lajur yang benar-benar terlihat di kamera. Pengaturan tersimpan di database dan berlaku mulai sesi berikutnya tanpa restart. Sesi historis tidak dihitung ulang memakai konfigurasi baru.
 
-Jika sudah memiliki JSON lama, jalankan backend dengan `TRAFFIC_ANALYSIS_CONFIG` menunjuk file tersebut pada startup migrasi pertama (untuk Docker, mount file dan teruskan variabelnya). Impor hanya dilakukan saat database belum memiliki pengaturan; setelah itu SQLite menjadi sumber utama. Bentuk terluarnya `{"minimum_active_seconds": 900, "roads": {}}`. Isi `roads` dengan key slug dari `CAMERA_ROUTES`. Setiap ruas memerlukan:
+Jika sudah memiliki JSON lama, jalankan backend dengan `TRAFFIC_ANALYSIS_CONFIG` menunjuk file tersebut pada startup migrasi pertama (untuk Docker, mount file dan teruskan variabelnya). Impor hanya dilakukan saat database belum memiliki pengaturan; setelah itu database menjadi sumber utama. Bentuk terluarnya `{"minimum_active_seconds": 900, "roads": {}}`. Isi `roads` dengan key slug dari `CAMERA_ROUTES`. Setiap ruas memerlukan:
 
 - `source`: `jogjakota` atau `jogjaprov`.
 - `direction`: arah pada gambar (`kiri_ke_kanan`, `kanan_ke_kiri`, `atas_ke_bawah`, `bawah_ke_atas`). Jika konfigurasi lama memakai arah diagonal, pilih ulang salah satu dari empat arah sebelum memulai sesi baru.

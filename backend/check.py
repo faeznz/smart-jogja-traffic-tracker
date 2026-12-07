@@ -1,15 +1,105 @@
 import asyncio
+import os
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
-from backend import main
+from backend import main, system_resources
 from backend.main import CAMERA_ROUTES, IouTracker, enters_region, fallback_cameras_from_catalog, proxy_target, rewrite_playlist
 from fastapi.testclient import TestClient
 
 
-def check_traffic_analysis():
+@patch.dict(os.environ, {"TRAFFIC_INFERENCE_DEVICE": "auto"})
+def check_inference_providers():
+    cpu, cuda = "CPUExecutionProvider", "CUDAExecutionProvider"
+    model = str(main.MODEL_PATH)
+    with patch.object(main.ort, "get_available_providers", return_value=[cpu]), \
+            patch.object(main.ort, "InferenceSession") as create:
+        assert main.create_inference_session() is create.return_value
+        create.assert_called_once_with(model, providers=[cpu])
+
+    with patch.object(main.ort, "get_available_providers", return_value=[cuda, cpu]), \
+            patch.object(main.ort, "preload_dlls", create=True) as preload, \
+            patch.object(main.ort, "InferenceSession") as create, \
+            patch.object(main.logger, "warning") as warn:
+        create.return_value.get_providers.return_value = [cuda, cpu]
+        assert main.create_inference_session() is create.return_value
+        preload.assert_called_once_with(directory="")
+        create.assert_called_once_with(model, providers=[cuda, cpu])
+        warn.assert_not_called()
+
+        create.reset_mock()
+        create.return_value.get_providers.return_value = [cpu]
+        assert main.create_inference_session() is create.return_value
+        create.assert_called_once_with(model, providers=[cuda, cpu])
+        warn.assert_called_once()
+
+        create.reset_mock()
+        fallback = Mock()
+        create.side_effect = [RuntimeError("CUDA unavailable"), fallback]
+        assert main.create_inference_session() is fallback
+        assert [call.kwargs["providers"] for call in create.call_args_list] == [[cuda, cpu], [cpu]]
+
+    with patch.dict(os.environ, {"TRAFFIC_INFERENCE_DEVICE": "cpu"}), \
+            patch.object(main.ort, "get_available_providers") as available, \
+            patch.object(main.ort, "InferenceSession") as create:
+        assert main.create_inference_session() is create.return_value
+        available.assert_not_called()
+        create.assert_called_once_with(model, providers=[cpu])
+
+    with patch.dict(os.environ, {"TRAFFIC_INFERENCE_DEVICE": "cuda"}), \
+            patch.object(main.ort, "get_available_providers", return_value=[cpu]), \
+            patch.object(main.ort, "InferenceSession") as create, \
+            patch.object(main.logger, "warning") as warn:
+        assert main.create_inference_session() is create.return_value
+        create.assert_called_once_with(model, providers=[cpu])
+        warn.assert_called_once()
+
+
+def check_system_resources():
+    nvml = system_resources.pynvml
+    with patch.object(nvml, "nvmlInit", side_effect=nvml.NVMLError_LibraryNotFound):
+        assert system_resources.SystemResources().gpu_percent() is None
+
+    with patch.object(nvml, "nvmlInit"), patch.object(nvml, "nvmlShutdown") as shutdown, \
+            patch.object(nvml, "nvmlDeviceGetCount", return_value=2), \
+            patch.object(nvml, "nvmlDeviceGetHandleByIndex", side_effect=[0, 1]), \
+            patch.object(nvml, "nvmlDeviceGetUtilizationRates", side_effect=[Mock(gpu=0), Mock(gpu=27)]), \
+            patch.object(system_resources.psutil, "cpu_percent", return_value=45) as cpu, \
+            patch.object(system_resources.psutil, "virtual_memory", return_value=Mock(percent=62)):
+        monitor = system_resources.SystemResources()
+        model = Mock()
+        try:
+            with patch.object(main, "postgres_dsn", return_value=None) as dsn, \
+                    patch.dict(os.environ, {"TRAFFIC_DATABASE_LOCATION": ""}), \
+                    patch.object(main.app.state, "system_resources", monitor, create=True), \
+                    patch.object(main.app.state, "model", model, create=True):
+                client = TestClient(main.app)
+                try:
+                    model.get_providers.return_value = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+                    response = client.get("/api/system/resources")
+                    assert response.status_code == 200 and response.headers["Cache-Control"] == "no-store"
+                    assert response.json() == {
+                        "cpu_percent": 45, "ram_percent": 62, "gpu_percent": 27,
+                        "inference_mode": "gpu", "database_location": "local",
+                    }
+                    model.get_providers.return_value = ["CPUExecutionProvider"]
+                    dsn.return_value = "postgresql://db.example.test/traffic"
+                    payload = client.get("/api/system/resources").json()
+                    assert payload["inference_mode"] == "cpu" and payload["database_location"] == "cloud"
+                    dsn.return_value = "postgresql://127.0.0.1:55432/traffic"
+                    assert client.get("/api/system/resources").json()["database_location"] == "local"
+                    cpu.assert_called_once_with(interval=0.1)
+                finally:
+                    client.close()
+        finally:
+            monitor.close()
+        shutdown.assert_called_once()
+
+
+@patch.object(main, "postgres_dsn", return_value=None)
+def check_traffic_analysis(_postgres_dsn):
     settings = {'source': 'jogjakota', 'direction': 'kiri_ke_kanan', 'roi': main.DEFAULT_REGION['points'],
                 'capacity_smp_hour': 20, 'factors': dict.fromkeys(main.MOTOR_CLASSES, 1), 'reference': 'Simulasi uji'}
     seed = main.TrafficConfig.model_validate({'roads': {
@@ -102,7 +192,8 @@ def check_traffic_analysis():
         assert next(row for row in client.get(endpoint).json()['roads'] if row['slug'] == 'jalan-tugu')['dj'] == 0.9
 
 
-def demo():
+@patch.object(main, "postgres_dsn", return_value=None)
+def demo(_postgres_dsn):
     check_traffic_analysis()
     assert len(CAMERA_ROUTES) == 18
     stream = "https://cctv.jogjaprov.go.id/cctv-proxy/atcs-kota/streams/cam.stream.m3u8"
@@ -280,7 +371,7 @@ def demo():
             main.app.state.workers = {}
             main.app.state.snapshots = {}
             main.app.state.snapshot_locks = {}
-            thumbnail_frame = main.np.zeros((180, 320, 3), dtype=main.np.uint8)
+            thumbnail_frame = main.np.zeros((1080, 1920, 3), dtype=main.np.uint8)
             async def thumbnail_checks():
                 with patch.object(main, 'camera_detail', new=AsyncMock(return_value={
                     "source": "jogjaprov",
@@ -289,6 +380,8 @@ def demo():
                     first = await main.camera_snapshot("jalan-tugu")
                     second = await main.camera_snapshot("jalan-tugu")
                     assert first.media_type == "image/jpeg" and first.body.startswith(b"\xff\xd8")
+                    thumbnail = main.cv2.imdecode(main.np.frombuffer(first.body, dtype=main.np.uint8), main.cv2.IMREAD_COLOR)
+                    assert thumbnail.shape == (540, 960, 3)
                     assert second.body == first.body and capture.call_count == 1
             asyncio.run(thumbnail_checks())
     finally:
@@ -296,5 +389,7 @@ def demo():
 
 
 if __name__ == "__main__":
+    check_inference_providers()
+    check_system_resources()
     demo()
     print("Backend checks passed")

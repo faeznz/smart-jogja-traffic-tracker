@@ -8,6 +8,7 @@ dist/
 .env
 .env.*
 !.env.example
+postgres-ca.crt
 *.tsbuildinfo
 frontend/vite.config.js
 frontend/vite.config.d.ts
