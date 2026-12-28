@@ -1,6 +1,6 @@
 # Pantau Jogja CCTV
 
-Aplikasi lokal untuk melihat CCTV pada 18 titik koridor jalan Yogyakarta dan menghitung kendaraan dengan YOLO26n. Backend FastAPI memakai Python; frontend React + Vite.
+Aplikasi lokal untuk melihat CCTV pada 18 titik koridor jalan Yogyakarta dan menghitung kendaraan dengan YOLO26s 960. Backend FastAPI memakai Python; frontend React + Vite.
 
 ## Kamera pilihan
 
@@ -231,7 +231,7 @@ Sesi dan event lintasan disimpan di database yang dipilih (default: SQLite `back
 
 ID CCTV Pemkot berasal dari [katalog Kota Yogyakarta](https://cctv.jogjakota.go.id/home/getdata). ID tersebut dipisahkan dari slug jalan agar riwayat koridor tidak bergantung pada nama tampilan kamera.
 
-Backend menjalankan ONNX YOLO26n di `backend/models/indotraffic_yolo26n.onnx` dengan ONNX Runtime. Backend mencoba CUDA jika tersedia; jika tidak, inferensi berjalan di CPU. Checkpoint training ada di `backend/models/indotraffic_yolo26n.pt`. Model ini dilatih pada dataset IndoTraffic, jadi evaluasi dengan rekaman Jogja tetap diperlukan sebelum mengandalkan hasilnya untuk seluruh kamera.
+Backend dan image Docker memakai `backend/models/indotraffic_yolo26s_960.onnx`, hasil ekspor `v2/candidate.onnx` dari [eksperimen IndoTraffic V2 E4 di Kaggle](https://www.kaggle.com/code/zulfanfaizunn/indotraffic-v2-yolo26-balanced-3-classes/output). YOLO26s menerima masukan 960 × 960. Urutan kelas API: `0` Sepeda Motor, `1` Mobil, `2` Kendaraan Berat (bus/truk). Untuk memperbarui instalasi dari source, hentikan sesi aktif lalu jalankan ulang `python run.py` atau bangun ulang image Docker. Uji kapasitas perangkat dengan jumlah kamera bertahap karena waktu pemrosesan dapat meningkat.
 
 Contoh:
 
@@ -251,7 +251,9 @@ Jika sudah memiliki JSON lama, jalankan backend dengan `TRAFFIC_ANALYSIS_CONFIG`
 
 - `source`: `jogjakota` atau `jogjaprov`.
 - `direction`: arah pada gambar (`kiri_ke_kanan`, `kanan_ke_kiri`, `atas_ke_bawah`, `bawah_ke_atas`). Jika konfigurasi lama memakai arah diagonal, pilih ulang salah satu dari empat arah sebelum memulai sesi baru.
-- `capacity_smp_hour`: kapasitas dalam SMP/jam pada arah dan lajur yang sama; `factors`: faktor SMP untuk `Bus`, `Mobil Penumpang`, `Sepeda Motor`, dan `Truck`; `reference`: sumber kalibrasi atau acuan PKJI.
+- `capacity_smp_hour`: kapasitas dalam SMP/jam pada arah dan lajur yang sama; `factors`: faktor SMP untuk `Sepeda Motor`, `Mobil`, dan `Kendaraan Berat`; `reference`: sumber kalibrasi atau acuan PKJI.
+
+Riwayat menampilkan bus dan truk sebagai satu kelompok, tetapi perhitungan DJ historis tetap memakai faktor asli sesi. Untuk sesi baru, faktor bus dan truk lama yang sama otomatis dipakai sebagai faktor gabungan. Jika berbeda, penghitungan kendaraan tetap berjalan tanpa DJ pada ruas itu sampai Anda menyimpan faktor gabungan di **Config > Parameter** dan memulai sesi baru.
 
 Jika DJ di atas 0,85, aplikasi mencari ruas pada kelompok arah koridor yang sama (Barat, Utara, Timur, atau Selatan). Di antara ruas yang terukur pada sesi yang sama dan memiliki DJ paling tinggi 0,85, dipilih ruas dengan jarak garis lurus antarkamera terpendek. Jika jaraknya sama, dipilih DJ yang lebih rendah. Koordinat disimpan saat sesi dimulai. Jika tidak ada kandidat di kelompok yang sama atau koordinat sesi tidak tersedia, respons mengembalikan `nearby_alternative: null`. Petugas perlu memeriksa akses jalan sebelum memakai saran pengalihan.
 

@@ -275,7 +275,7 @@ h1 { margin: 5px 0 6px; color: var(--ink); font-size: 25px; line-height: 1.2; le
   .results-table { min-width: 0; display: block; }
   .results-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .results-table tbody { display: grid; gap: 12px; }
-  .results-table tbody tr { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); padding: 12px; border: 0; border-radius: 9px; background: #1d1c25; }
+  .results-table tbody tr { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); padding: 12px; border: 0; border-radius: 9px; background: #1d1c25; }
   .results-table td { min-width: 0; padding: 8px 4px; text-align: center; font-size: 16px; }
   .results-table td:first-child, .results-table td:nth-child(2), .results-table td:last-child { grid-column: 1 / -1; }
   .results-table td:first-child strong { font-size: 14px; }
@@ -284,8 +284,7 @@ h1 { margin: 5px 0 6px; color: var(--ink); font-size: 25px; line-height: 1.2; le
   .results-table td:nth-child(n+3)::before { display: block; margin-bottom: 6px; color: var(--muted); font-size: 10px; font-weight: 400; }
   .results-table td:nth-child(3)::before { content: 'Motor'; }
   .results-table td:nth-child(4)::before { content: 'Mobil'; }
-  .results-table td:nth-child(5)::before { content: 'Bus'; }
-  .results-table td:nth-child(6)::before { content: 'Truk'; }
+  .results-table td:nth-child(5)::before { content: 'Bus/truk'; }
   .results-table td:last-child { display: flex; align-items: center; justify-content: space-between; margin-top: 8px; padding-top: 12px; border-top: 1px solid var(--line); }
   .results-table td:last-child::before { margin-bottom: 0; content: 'Total kendaraan'; font-size: 12px; }
   .results-table-wrap { overflow: visible; }
@@ -419,7 +418,7 @@ h1 { margin: 5px 0 6px; color: var(--ink); font-size: 25px; line-height: 1.2; le
 .modal-stat-heading { display: grid; justify-content: start; gap: 4px; padding: 0; border: 0; }
 .modal-stat-heading strong { text-align: left; font-size: 34px; }
 .modal-stat-heading small { color: var(--muted); }
-.object-counts { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px; margin: 16px 0 4px; }
+.object-counts { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 8px; margin: 16px 0 4px; }
 .object-counts div { display: flex; flex-direction: column; justify-content: space-between; gap: 6px; padding: 10px; border-radius: 9px; background: #392f29; }
 .object-counts dt { font-size: 12px; color: var(--muted); }
 .object-counts dd { margin: 0; font-weight: 700; font-size: 18px; }

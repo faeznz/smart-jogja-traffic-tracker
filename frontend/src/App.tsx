@@ -23,7 +23,7 @@ type SystemResources = { cpu_percent: number; ram_percent: number; gpu_percent: 
 const API = ''
 const DIRECTIONS = ['Utara', 'Timur', 'Selatan', 'Barat']
 const BEARINGS = [0, 90, 180, 270]
-const VEHICLE_CLASSES = ['Sepeda Motor', 'Mobil Penumpang', 'Bus', 'Truck']
+const VEHICLE_CLASSES = ['Sepeda Motor', 'Mobil', 'Kendaraan Berat']
 const CCTV_SOURCES = {
   jogjaprov: { label: 'CCTV Pemprov DIY', host: 'cctv.jogjaprov.go.id' },
   jogjakota: { label: 'CCTV Pemkot Yogyakarta', host: 'cctvjss.jogjakota.go.id' },
@@ -207,11 +207,11 @@ function SessionAnalysis({ result, failed, retry }: ReturnType<typeof useSession
 type CameraSource = CameraInfo['source']
 type CalibrationChoice = { slug: string; name: string; source: CameraSource }
 type CalibrationDraft = { reference: string; capacity_smp_hour: string; direction: string; factors: Record<string, string> }
-type CalibrationResponse = { calibration: (CalibrationDraft & { source: CameraSource }) | null }
+type CalibrationResponse = { calibration: (CalibrationDraft & { source: CameraSource }) | null; needs_heavy_factor?: boolean }
 const COUNT_DIRECTIONS = {
   bawah_ke_atas: '↑ Ke atas', kanan_ke_kiri: '← Ke kiri', kiri_ke_kanan: '→ Ke kanan', atas_ke_bawah: '↓ Ke bawah',
 }
-const CLASS_LABELS = ['Sepeda motor', 'Mobil penumpang', 'Bus', 'Truk']
+const CLASS_LABELS = ['Sepeda motor', 'Mobil', 'Bus/truk']
 const PKJI_PRESETS = [
   ['4/2-T · < 1.050 kendaraan/jam/lajur', '4-11', '0.40', '1.30'],
   ['4/2-T · > 1.050 kendaraan/jam/lajur', '4-11', '0.25', '1.20'],
@@ -272,6 +272,7 @@ function CalibrationForm({ road, source, tab, onOpenCamera }: { road: Calibratio
   const update = (field: keyof Omit<CalibrationDraft, 'factors'>, value: string) => { setDraft(prev => ({ ...prev, [field]: value })); setSaved(false) }
 
   return <form className="calibration-form" hidden={tab === 'source'} onSubmit={submit}>
+    {data.needs_heavy_factor && <p role="status">Faktor SMP bus dan truk sebelumnya berbeda. Isi satu faktor Bus/truk di tab Parameter dan simpan untuk menghitung DJ pada sesi baru.</p>}
     <div id="config-panel-area" role="tabpanel" aria-labelledby="config-tab-area" className="calibration-fields" hidden={tab !== 'area'}>
     <p>Pilih arah kendaraan sesuai tayangan kamera.</p>
     {calibration && calibration.source !== source && <p>Menyimpan sumber ini akan mengganti kalibrasi ruas dari {CCTV_SOURCES[calibration.source].label} untuk sesi baru.</p>}
@@ -287,7 +288,7 @@ function CalibrationForm({ road, source, tab, onOpenCamera }: { road: Calibratio
       <p>Pilih sesuai tipe jalan, lebar jalur, dan volume lalu lintas. Bus dan truk memakai faktor kendaraan sedang (KS). <a href={PKJI_URL} target="_blank" rel="noreferrer">PKJI 2023, Tabel 4-10 dan 4-11</a>.</p>
       <ul>{PKJI_PRESETS.map(([label, table, motor, ks]) => <li key={label}>
         <button type="button" className="button secondary-button" onClick={() => {
-          setDraft(prev => ({ ...prev, factors: { 'Sepeda Motor': motor, 'Mobil Penumpang': '1', Bus: ks, Truck: ks }, reference: prev.reference || `Faktor EMP: PKJI 2023 Tabel ${table}, ${label}; bus/truk sebagai KS.` }))
+          setDraft(prev => ({ ...prev, factors: { 'Sepeda Motor': motor, Mobil: '1', 'Kendaraan Berat': ks }, reference: prev.reference || `Faktor EMP: PKJI 2023 Tabel ${table}, ${label}; bus/truk sebagai KS.` }))
           setSaved(false)
         }}><strong>{label}</strong><span>Motor {motor.replace('.', ',')} · Bus/truk {ks.replace('.', ',')}</span></button>
       </li>)}</ul>
@@ -495,7 +496,7 @@ function Player({ camera, stats, onAreaSaved }: { camera: CameraInfo; stats: Cam
         </g>)}
         {draft && <circle className="area-cursor" cx={cursor.x * frame.width} cy={cursor.y * frame.height} r={Math.min(frame.width, frame.height) * .014} />}
       </svg>}
-      <div className="video-status"><span className={state === 'Deteksi aktif' ? 'status-dot live' : 'status-dot'} />{state === 'Deteksi aktif' ? 'LIVE · YOLO26N' : state}</div>
+      <div className="video-status"><span className={state === 'Deteksi aktif' ? 'status-dot live' : 'status-dot'} />{state === 'Deteksi aktif' ? 'LIVE · YOLO26s 960' : state}</div>
     </> : <div className="video-empty"><div className="empty-camera"><Camera size={24} /></div><strong>Pilih titik akses untuk memulai</strong><span>Video dan deteksi kendaraan akan ditampilkan di sini</span></div>}
     <span className="video-watermark">ARUS JOGJA <i>·</i> ATCS</span>
   </div>

@@ -1,6 +1,7 @@
 import asyncio
 import os
 import tempfile
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
@@ -127,12 +128,37 @@ def check_system_resources():
         shutdown.assert_called_once()
 
 
+def check_detector():
+    model = Mock()
+    model.get_inputs.return_value = [Mock(shape=[1, 3, 960, 960])]
+    model.get_inputs.return_value[0].name = 'images'
+    model.get_outputs.return_value = [Mock(shape=[1, 7, 18900])]
+    model.get_modelmeta.return_value.custom_metadata_map = {
+        'names': "{0: 'Sepeda Motor', 1: 'Mobil', 2: 'Kendaraan Berat'}"
+    }
+    output = main.np.zeros((1, 7, 18900), dtype=main.np.float32)
+    for i in range(3):
+        output[0, :4, i] = [480, 480, 240, 120]
+        output[0, 4+i, i] = .95 - i * .1
+    output[0, :, 3] = output[0, :, 0]
+    model.run.return_value = [output]
+    with patch.multiple(main.app.state, create=True, model=model, model_input=main.validate_detector(model),
+                        inference_lock=threading.Lock()):
+        result = main.detect_frame(main.np.zeros((720, 1280, 3), dtype=main.np.uint8), .25, 'test')
+    assert model.run.call_args.args[1]['images'].shape == (1, 3, 960, 960)
+    assert result['counts'] == {'Sepeda Motor': 1, 'Mobil': 1, 'Kendaraan Berat': 1}
+    assert [d['class_name'] for d in result['detections']] == ['Sepeda Motor', 'Mobil', 'Kendaraan Berat']
+    assert all(d['bbox_xyxy'] == [480, 280, 800, 440] for d in result['detections'])
+
+
 @patch.object(main, "postgres_dsn", return_value=None)
 def check_traffic_analysis(_postgres_dsn):
     settings = {'source': 'jogjakota', 'direction': 'kiri_ke_kanan', 'roi': main.DEFAULT_REGION['points'],
-                'capacity_smp_hour': 20, 'factors': dict.fromkeys(main.MOTOR_CLASSES, 1), 'reference': 'Simulasi uji'}
+                'capacity_smp_hour': 20, 'factors': dict.fromkeys(main.CLASS_NAMES, 1), 'reference': 'Simulasi uji'}
+    old = {'Sepeda Motor': 1, 'Mobil Penumpang': 1, 'Bus': 2, 'Truck': 2}
     seed = main.TrafficConfig.model_validate({'roads': {
-        'jalan-tugu': {**settings, 'origin': 'A', 'destination': 'C'},
+        'jalan-tugu': {**settings, 'origin': 'A', 'destination': 'C', 'factors': old},
+        'jalan-juadi': {**settings, 'factors': {**old, 'Truck': 3}},
         'jalan-magelang': {**settings, 'origin': 'A', 'destination': 'B'},
         'jalan-affandi': {**settings, 'origin': 'B', 'destination': 'C'},
         'jalan-bantul': settings,
@@ -145,7 +171,15 @@ def check_traffic_analysis(_postgres_dsn):
         client = TestClient(main.app)
         calibration_url = '/api/traffic-calibration/jalan-tugu'
         query_url = calibration_url + '?source=jogjakota'
-        assert client.get(query_url).json()['calibration']['capacity_smp_hour'] == '20'
+        original = client.get(query_url).json()['calibration']
+        assert original['capacity_smp_hour'] == '20'
+        assert original['factors'] == {'Sepeda Motor': '1', 'Mobil': '1', 'Kendaraan Berat': '2'}
+        conflict = client.get('/api/traffic-calibration/jalan-juadi?source=jogjakota').json()
+        assert conflict['needs_heavy_factor'] and 'Kendaraan Berat' not in conflict['calibration']['factors']
+        snapshot = main.TrafficConfig.model_validate_json(seed.session_snapshot())
+        assert snapshot.roads['jalan-juadi'].capacity_smp_hour is None
+        assert snapshot.roads['jalan-tugu'].factors['Kendaraan Berat'] == 2
+        assert seed.roads['jalan-juadi'].factors['Truck'] == 3
         updated = {**{key: value for key, value in settings.items() if key != 'roi'}, 'origin': 'A', 'destination': 'C', 'capacity_smp_hour': 40}
         assert client.put('/api/cameras/jalan-tugu/region?source=jogjakota', json=main.DEFAULT_REGION).status_code == 200
         assert client.get('/api/cameras/jalan-tugu/stats?source=jogjakota').json()['region'] == main.DEFAULT_REGION
@@ -169,7 +203,7 @@ def check_traffic_analysis(_postgres_dsn):
         assert client.patch(calibration_url + '/direction', json={'source': 'jogjakota', 'direction': 'bawah_ke_atas'}).json()['direction'] == 'bawah_ke_atas'
         revised = client.get(query_url).json()['calibration']
         assert revised['direction'] == 'bawah_ke_atas' and revised['capacity_smp_hour'] == '40'
-        assert revised['reference'] == settings['reference'] and revised['factors']['Bus'] == '1'
+        assert revised['reference'] == settings['reference'] and revised['factors']['Kendaraan Berat'] == '1'
         assert client.patch(calibration_url + '/direction', json={'source': 'jogjaprov', 'direction': 'bawah_ke_atas'}).status_code == 409
         with patch.dict(main.os.environ, {'TRAFFIC_ANALYSIS_CONFIG': str(path)}):
             main.initialize_database()
@@ -182,8 +216,8 @@ def check_traffic_analysis(_postgres_dsn):
             session = main.start_recording_row(slug, 'jogjakota', 'test', direction='kiri_ke_kanan', region=main.DEFAULT_REGION)
             main.update_recording_source(session, 'jogjakota')
             for track_id in range(count):
-                main.save_crossing(session, track_id, 'Mobil Penumpang', 'kiri_ke_kanan')
-            main.save_crossing(session, 99, 'Mobil Penumpang', 'kanan_ke_kiri')
+                main.save_crossing(session, track_id, 'Mobil', 'kiri_ke_kanan')
+            main.save_crossing(session, 99, 'Mobil', 'kanan_ke_kiri')
         endpoint = '/api/monitoring/sessions/test/analysis'
         assert client.get('/api/monitoring/sessions/missing/analysis').status_code == 404
         now = datetime.now(timezone.utc)
@@ -196,7 +230,7 @@ def check_traffic_analysis(_postgres_dsn):
         assert roads['jalan-tugu']['potential_congestion'] is True
         assert roads['jalan-tugu']['dj'] == 0.9
         assert roads['jalan-magelang']['potential_congestion'] is False
-        assert roads['jalan-tugu']['counts']['Mobil Penumpang'] == 18
+        assert roads['jalan-tugu']['counts']['Mobil'] == 18
         assert roads['jalan-tugu']['nearby_alternative'] == {
             'road_slug': 'jalan-magelang', 'road_name': 'Jalan Magelang', 'dj': 0.85, 'distance_m': 111,
         }
@@ -207,7 +241,7 @@ def check_traffic_analysis(_postgres_dsn):
         with main.database() as db:
             bantul_id = db.execute("SELECT id FROM recording_sessions WHERE batch_id='test' AND slug='jalan-bantul'").fetchone()[0]
         for track_id in range(2, 18):
-            main.save_crossing(bantul_id, track_id, 'Mobil Penumpang', 'kiri_ke_kanan')
+            main.save_crossing(bantul_id, track_id, 'Mobil', 'kiri_ke_kanan')
         bantul = next(row for row in client.get(endpoint).json()['roads'] if row['slug'] == 'jalan-bantul')
         assert bantul['potential_congestion'] and bantul['nearby_alternative'] is None
         with main.database() as db:
@@ -219,6 +253,18 @@ def check_traffic_analysis(_postgres_dsn):
                        (main.json.dumps(settings['roi']),))
         assert main.monitoring_snapshot('test')['count_method'] == 'area'
         assert next(row for row in client.get(endpoint).json()['roads'] if row['slug'] == 'jalan-tugu')['dj'] == 0.9
+
+        main.create_monitoring_batch('historical')
+        legacy = main.start_recording_row('jalan-juadi', 'jogjakota', 'historical', direction='kiri_ke_kanan', region=main.DEFAULT_REGION)
+        for i, name in enumerate(['Bus', 'Truck', 'Mobil Penumpang']):
+            main.save_crossing(legacy, i, name, 'kiri_ke_kanan')
+        with main.database() as db:
+            db.execute("UPDATE monitoring_batches SET analysis_config=?, started_at=?, stopped_at=?, status='stopped' WHERE batch_id='historical'",
+                       (seed.model_dump_json(), (now - timedelta(hours=1)).isoformat(), now.isoformat()))
+        assert main.recording_snapshot('jalan-juadi')['total_vehicles'] == 3
+        historical = next(s for s in main.monitoring_history() if s['batch_id'] == 'historical')
+        assert historical['crossed_counts'] == {'Sepeda Motor': 0, 'Mobil': 1, 'Kendaraan Berat': 2}
+        assert main.monitoring_analysis('historical')['roads'][0]['smp_hour'] == 6
 
 
 @patch.object(main, "postgres_dsn", return_value=None)
@@ -246,10 +292,10 @@ def demo(_postgres_dsn):
     assert [c['name'] for c in fallback if c['available']] == ['Jalan Tugu']
     assert fallback[1]['lat'] == -7.8 and fallback[1]['road_type'] == '4/2-T'
     tracker = IouTracker()
-    detection = {"class_id": 3, "class_name": "Sepeda Motor", "confidence": 0.9, "bbox_xyxy": [10, 10, 30, 30]}
+    detection = {"class_id": 0, "class_name": "Sepeda Motor", "confidence": 0.9, "bbox_xyxy": [10, 10, 30, 30]}
     track_id = tracker.update([detection])[0]["track_id"]
     assert tracker.update([{**detection, "bbox_xyxy": [11, 10, 31, 30]}])[0]["track_id"] == track_id
-    assert tracker.update([{**detection, "class_id": 0}])[0]["track_id"] != track_id
+    assert tracker.update([{**detection, "class_id": 1, "class_name": "Mobil"}])[0]["track_id"] != track_id
     path = [(0.10, .3), (0.11, .3), (0.12, .3), (0.13, .3)]
     assert main.moves_in_direction(path, 'kiri_ke_kanan')
     assert main.moves_in_direction(path[::-1], 'kanan_ke_kiri')
@@ -362,7 +408,7 @@ def demo(_postgres_dsn):
             assert main.monitoring_snapshot(batch)["status"] == "recording"
             assert main.batch_is_counting(first) and main.batch_is_counting(second)
             main.save_crossing(first, 1, "Sepeda Motor", "atas_ke_bawah")
-            main.save_crossing(second, 2, "Bus", "kiri_ke_kanan")
+            main.save_crossing(second, 2, "Kendaraan Berat", "kiri_ke_kanan")
             snapshot = main.monitoring_snapshot()
             assert snapshot["active"] and snapshot["batch_id"] == batch
             assert len(snapshot["cameras"]) == 2
@@ -418,6 +464,7 @@ def demo(_postgres_dsn):
 
 
 if __name__ == "__main__":
+    check_detector()
     check_inference_providers()
     check_system_resources()
     demo()

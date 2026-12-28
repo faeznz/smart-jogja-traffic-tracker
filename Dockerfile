@@ -17,11 +17,11 @@ RUN if [ "$TARGETARCH" = "amd64" ]; then \
         pip install --no-cache-dir -r backend/requirements.txt; \
     fi
 COPY backend/main.py backend/check.py backend/storage.py backend/migrate_settings.py backend/system_resources.py backend/traffic_analysis.py backend/
-COPY backend/models/indotraffic_yolo26n.onnx backend/models/
+COPY backend/models/indotraffic_yolo26s_960.onnx backend/models/
 COPY --chmod=0644 backend/certs/arus-jogja-postgres.crt /run/secrets/postgres_ca
 COPY --from=frontend /ui/dist frontend/dist
 RUN python -m backend.check && \
-    python -c "from backend.main import create_inference_session; create_inference_session()" && \
+    python -c "from backend.main import create_inference_session, validate_detector; validate_detector(create_inference_session())" && \
     if [ "$TARGETARCH" = "amd64" ]; then \
         python -c "from backend.main import ort; assert 'CUDAExecutionProvider' in ort.get_available_providers()"; \
     fi

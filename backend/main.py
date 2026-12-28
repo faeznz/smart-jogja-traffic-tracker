@@ -1,3 +1,4 @@
+import ast
 import asyncio
 import base64
 import json
@@ -27,18 +28,21 @@ from starlette.concurrency import run_in_threadpool
 
 from backend.storage import connect, create_schema, database_location, lock_postgres_schema, postgres_dsn, postgres_pool
 from backend.system_resources import SystemResources
-from backend.traffic_analysis import DIRECTIONS, DJ_LIMIT, Calibration, Direction, Road, TrafficConfig, camera_coordinates, nearby_alternative, road_metrics
+from backend.traffic_analysis import (
+    CLASS_NAMES, DIRECTIONS, DJ_LIMIT, Calibration, Direction, Road, TrafficConfig,
+    camera_coordinates, nearby_alternative, road_metrics, vehicle_counts,
+)
 
 BASE_URL = "https://cctv.jogjaprov.go.id"
 API_URL = f"{BASE_URL}/api/v1"
 SECONDARY_BASE_URL = "https://cctv.jogjakota.go.id"
 SECONDARY_STREAM_HOST = "cctvjss.jogjakota.go.id"
 STREAM_ROOT = "/cctv-proxy/"
-MODEL_PATH = Path(__file__).resolve().parent / "models" / "indotraffic_yolo26n.onnx"
+MODEL_PATH = Path(__file__).resolve().parent / "models" / "indotraffic_yolo26s_960.onnx"
 DB_PATH = Path(os.environ.get("TRAFFIC_DB_PATH", Path(__file__).resolve().parent / "traffic.sqlite3"))
-CLASS_NAMES = ["Bus", "Mobil Penumpang", "Pejalan Kaki", "Sepeda Motor", "Truck", "Unmotorized"]
-MOTOR_CLASSES = {"Bus", "Mobil Penumpang", "Sepeda Motor", "Truck"}
-IMAGE_SIZE = 640
+IMAGE_SIZE = 960
+
+
 def rectangle_region(x, y, width, height):
     return {"points": [{"x": px, "y": py} for px, py in (
         (x, y), (x + width, y), (x + width, y + height), (x, y + height))]}
@@ -133,6 +137,16 @@ def create_inference_session():
     return cpu_session
 
 
+def validate_detector(model):
+    input_tensor = model.get_inputs()[0]
+    output_shape = model.get_outputs()[0].shape
+    names = ast.literal_eval(model.get_modelmeta().custom_metadata_map.get('names', '{}'))
+    if (input_tensor.shape != [1, 3, IMAGE_SIZE, IMAGE_SIZE] or output_shape != [1, 4 + len(CLASS_NAMES), 18900]
+            or names != dict(enumerate(CLASS_NAMES))):
+        raise RuntimeError(f'Model {MODEL_PATH.name} tidak cocok dengan ukuran dan kelas detektor V2.')
+    return input_tensor.name
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     new_tracker()
@@ -150,7 +164,7 @@ async def lifespan(app: FastAPI):
     app.state.monitoring_watchdogs = {}
     try:
         app.state.model = create_inference_session()
-        app.state.model_input = app.state.model.get_inputs()[0].name
+        app.state.model_input = validate_detector(app.state.model)
         app.state.inference_lock = threading.Lock()
         initialize_database()
         with postgres_pool(postgres_dsn()) as pool:
@@ -298,7 +312,7 @@ def create_monitoring_batch(batch_id: str, config: Optional[TrafficConfig] = Non
     with database() as connection:
         connection.execute(
             "INSERT INTO monitoring_batches(batch_id,requested_at,status,analysis_config,count_method,camera_locations) VALUES(?,?,'preparing',?,'area_direction',?)",
-            (batch_id, datetime.now(timezone.utc).isoformat(), (config or load_traffic_config(connection)).model_dump_json(), json.dumps(locations or {})),
+            (batch_id, datetime.now(timezone.utc).isoformat(), (config or load_traffic_config(connection)).session_snapshot(), json.dumps(locations or {})),
         )
 
 
@@ -451,15 +465,14 @@ def recording_snapshot(slug: str):
         ).fetchone()
         if not row:
             return None
-        counts = {name: 0 for name in CLASS_NAMES}
-        for event in connection.execute(
+        events = connection.execute(
             "SELECT class_name,COUNT(*) AS total FROM crossings WHERE session_id=? GROUP BY class_name",
             (row["id"],),
-        ):
-            counts[event["class_name"]] = event["total"]
+        )
+        counts = vehicle_counts({event['class_name']: event['total'] for event in events})
     session = dict(row)
     session["crossed_counts"] = counts
-    session["total_vehicles"] = sum(counts[name] for name in MOTOR_CLASSES)
+    session["total_vehicles"] = sum(counts.values())
     return session
 
 
@@ -498,8 +511,7 @@ def monitoring_snapshot(batch_id: Optional[str] = None):
     workers = getattr(app.state, "workers", {})
     locations = json.loads(batch['camera_locations']) if batch['camera_locations'] else {}
     for session in sessions:
-        counts = {name: 0 for name in CLASS_NAMES}
-        counts.update(counts_by_session.get(session["id"], {}))
+        counts = vehicle_counts(counts_by_session.get(session["id"], {}))
         worker = workers.get(session["slug"])
         cameras.append({
             "slug": session["slug"],
@@ -511,7 +523,7 @@ def monitoring_snapshot(batch_id: Optional[str] = None):
             "error": worker.error if worker and worker.recording_id == session["id"] else None,
             "visible_counts": worker.counts if worker and worker.recording_id == session["id"] else {name: 0 for name in CLASS_NAMES},
             "crossed_counts": counts,
-            "total_vehicles": sum(counts[name] for name in MOTOR_CLASSES),
+            "total_vehicles": sum(counts.values()),
         })
     return {
         "active": active,
@@ -547,7 +559,7 @@ def monitoring_history(limit: int = 30, offset: int = 0):
         } | {
             "camera_count": len(snapshot["cameras"]),
             "crossed_counts": counts,
-            "total_vehicles": sum(counts[name] for name in MOTOR_CLASSES),
+            "total_vehicles": sum(counts.values()),
         })
     return history
 
@@ -1100,7 +1112,7 @@ class CameraWorker:
         next_centers, matching = {}, []
         for detection in tracked:
             name, track_id = detection['class_name'], detection['track_id']
-            if name not in MOTOR_CLASSES:
+            if name not in CLASS_NAMES:
                 continue
             left, _, right, bottom = detection['bbox_xyxy']
             point = ((left + right) / (2 * width), bottom / height)
@@ -1590,7 +1602,11 @@ def traffic_calibration(slug: str, source: Literal['jogjakota', 'jogjaprov']):
         raise HTTPException(404, 'Ruas tidak ditemukan.')
     with database() as connection:
         road = load_traffic_config(connection).roads.get(slug)
-    return {'calibration': road if road and road.source == source else None}
+    if not road or road.source != source:
+        return {'calibration': None}
+    factors = road.current_factors()
+    return {'calibration': road.model_copy(update={'factors': factors}),
+            'needs_heavy_factor': factors is not None and 'Kendaraan Berat' not in factors}
 
 
 @app.put('/api/traffic-calibration/{slug}')
